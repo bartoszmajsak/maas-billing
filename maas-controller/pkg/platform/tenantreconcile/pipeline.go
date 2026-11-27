@@ -86,6 +86,13 @@ func RunPlatform(
 		return nil, fmt.Errorf("kustomize: %w", err)
 	}
 
+	off, reason, err := resolveIPPResponseOff(ctx, c, rendered, params, configUID(mcfg))
+	if err != nil {
+		return nil, fmt.Errorf("resolve ipp response processing: %w", err)
+	}
+	params.IPPResponseOff = off
+	log.V(1).Info("Resolved ipp response processing", "off", off, "reason", reason)
+
 	resources, err := PostRender(ctx, log, tenant, rendered, params)
 	if err != nil {
 		return nil, fmt.Errorf("post-render: %w", err)

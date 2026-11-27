@@ -53,6 +53,12 @@ type PlatformParams struct {
 	// PayloadProcessingTargetMemory is the HPA target memory utilization percentage (default 80).
 	PayloadProcessingTargetMemory int32
 
+	// IPPResponseOff renders ext_proc.ipp with response SKIP/NONE/SKIP because no profile in
+	// the tenant's plugins ConfigMap processes responses. Next to the EPP, which also streams
+	// the response body, a streamed ipp response leaves bodies empty or stalled on Envoy
+	// without envoyproxy/envoy#45355 (envoyproxy/envoy#47449).
+	IPPResponseOff bool
+
 	// PayloadProcessingResources overrides resource requests/limits for the payload-processing container.
 	// Full replacement: when set, the entire resources block is replaced (not merged with base manifest).
 	PayloadProcessingResources *corev1.ResourceRequirements
@@ -918,6 +924,12 @@ func patchPayloadProcessingEnvoyFilter(log logr.Logger, r *unstructured.Unstruct
 		}
 
 		configPatches[i] = patch
+	}
+
+	if params.IPPResponseOff {
+		if err := disableIPPResponseProcessing(configPatches[:filterPatchCount]); err != nil {
+			return err
+		}
 	}
 
 	// Patches 4–7 disable ext_proc on all non-inference maas-api routes; the EPP reorder
