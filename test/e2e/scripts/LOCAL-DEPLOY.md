@@ -70,28 +70,41 @@ Kind cluster (maas-local)
 |   +-- maas-controller                 # Reconciles MaaS CRDs -> Kuadrant policies
 |   +-- postgres                        # PostgreSQL 16 (ephemeral, API key storage)
 |
-+-- kserve (3 pods)
-|   +-- kserve-controller-manager       # KServe (opendatahub fork)
-|   +-- llmisvc-controller-manager      # LLMInferenceService controller
-|   +-- kserve-localmodel-controller    # Local model cache controller
++-- opendatahub (1 pod)
+|   +-- llmisvc-controller-manager      # LLMInferenceService controller (KServe odh-xks overlay)
+|
++-- lws-system (1 pod)                  # LeaderWorkerSet, watched by the LLMIS controller
 |
 +-- cert-manager (3 pods)               # TLS certificate management
 +-- metallb-system (2 pods)             # LoadBalancer for Kind
 +-- kube-system (7 pods)                # Kubernetes core
 |
-+-- llm (0 pods, networking only)       # External model namespace
++-- llm (0 pods)                        # External model namespace, only with LOCAL_EXTERNAL_MODEL=true
 |   +-- ExternalModel: llm-katan-openai # -> 3-147-232-199.sslip.io (AWS, Let's Encrypt TLS)
-|   +-- ServiceEntry + DestinationRule  # Created by controller
-|   +-- HTTPRoute + AuthPolicy          # Created by controller
 |
 +-- llm-internal (1 pod)                # Internal model namespace
-|   +-- LLMInferenceService: sim-internal  # llm-d inference simulator
-|   +-- HTTPRoute + AuthPolicy          # Created by controller
+|   +-- LLMInferenceService: sim-internal  # llm-d inference simulator, echo mode, model test/sim-echo
+|   +-- HTTPRoute                       # Created by KServe
 |
 +-- models-as-a-service (0 pods)        # Subscription namespace
     +-- MaaSSubscription                # Token rate limits
     +-- MaaSAuthPolicy                  # Group-based access control
 ```
+
+### Environment variables
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `ISTIO_VERSION` | `1.29.2` | istioctl version used (downloaded into `~/.cache/maas-local` if PATH has another) |
+| `KUADRANT_VERSION` | `1.4.2` | Kuadrant Helm chart |
+| `KSERVE_COMMIT` | from `maas-controller/go.mod` | opendatahub-io/kserve commit for CRDs, manifests and the LLMIS controller image |
+| `LOCAL_PAYLOAD_PROCESSING` | `ipp` | Annotates the default MaasTenantConfig for the IPP |
+| `LOCAL_EXTERNAL_MODEL` | `false` | Deploys the llm-katan external model fixture |
+| `MAAS_GATEWAY_HOST` | `maas.kind.local` | Hostname of the HTTPS listener and its certificate |
+| `ALLOWED_ROUTE_NAMESPACES` | gateway, MaaS, `llm`, `llm-internal` | Namespaces whose HTTPRoutes the Gateway admits |
+
+Tokens for the gateway need the audience `https://kubernetes.default.svc`:
+`kubectl create token <sa> --audience https://kubernetes.default.svc`.
 
 ## How It Matches OpenShift
 
@@ -100,9 +113,11 @@ Kind cluster (maas-local)
 | Gateway namespace | openshift-ingress | istio-system |
 | GatewayClass | openshift-default | istio |
 | Kuadrant | OLM operator | Helm chart |
-| KServe | ODH operator + DataScienceCluster | Vanilla KServe + opendatahub fork images |
-| MaaS deploy mode | `deploy.sh --deployment-mode kustomize` (odh overlay) | Custom kustomize overlay (TLS backend) |
-| maas-api TLS | OpenShift service-ca auto-cert | cert-manager CA chain |
+| KServe | ODH operator + DataScienceCluster | `config/overlays/odh-xks` at the commit `maas-controller/go.mod` replaces kserve with |
+| MaaS deploy mode | `deploy.sh --deployment-mode kustomize` (odh overlay) | `deployment/base/maas-controller/overlays/xks` (the supported non-OpenShift install) |
+| maas-api TLS | OpenShift service-ca auto-cert | cert-manager CA chain (`rhai-ca-issuer` backed by the MaaS root CA) |
+| Gateway listeners | HTTPS 443 | HTTP 80 and HTTPS 443 (`MAAS_GATEWAY_HOST`, default `maas.kind.local`) |
+| Payload processing | Praxis (default) or IPP | IPP (`LOCAL_PAYLOAD_PROCESSING=ipp`); Praxis needs the AI gateway controller |
 | Authorino CA trust | service-ca bundle in system trust store | Init container injects CA into SSL_CERT_FILE |
 | PostgreSQL | registry.redhat.io/rhel9/postgresql-16 | postgres:16-alpine |
 | LoadBalancer | Cloud provider / OpenShift router | MetalLB |
@@ -118,7 +133,7 @@ The only difference is infrastructure (Kind vs OpenShift, MetalLB vs cloud LB).
 Client
   |
   v
-Gateway (port 80)                                    # identical to OpenShift
+Gateway (port 80 or 443)                             # OpenShift serves 443 only
   |
   +-- Kuadrant Wasm filter (auth check)              # identical to OpenShift
   |     |
@@ -183,7 +198,7 @@ API_KEY=$(kubectl exec -n maas-system deployment/maas-api -- curl -sk \
 # List models
 curl -s http://localhost:8080/v1/models -H "Authorization: Bearer $API_KEY" | jq .
 
-# External model (llm-katan on AWS)
+# External model (llm-katan on AWS, only with LOCAL_EXTERNAL_MODEL=true)
 curl -s http://localhost:8080/llm/llm-katan-openai/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
@@ -193,7 +208,7 @@ curl -s http://localhost:8080/llm/llm-katan-openai/v1/chat/completions \
 curl -s http://localhost:8080/llm-internal/sim-internal/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"facebook/opt-125m","messages":[{"role":"user","content":"Hello!"}],"max_tokens":20}' | jq .
+  -d '{"model":"test/sim-echo","messages":[{"role":"user","content":"Hello!"}],"max_tokens":20}' | jq .
 
 # Verify auth rejection
 curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/v1/models  # 401
@@ -236,10 +251,17 @@ Verify the CA trust: `kubectl get configmap maas-ca-bundle -n kuadrant-system`.
 Check the DestinationRule: `kubectl get dr -n llm -o yaml`.
 The llm-katan endpoint uses Let's Encrypt via sslip.io — the cert should be trusted.
 
-**Controller keeps restarting**:
-The Tenant PR added a watch on `Authentication.config.openshift.io` which doesn't exist
-on Kind. The controller logs `no matches for kind "Authentication"` errors but still works
-(it retries every 10s). This is expected on non-OpenShift clusters.
+**No AITenant or maas-api after the controller starts**:
+Don't install a stub `authentications.config.openshift.io` CRD. The xKS controller watches it when
+it exists, has no RBAC for it, and never bootstraps the default AITenant. Only the Route CRD stub is
+needed (the LLMIS controller watches Routes).
+
+**Every model request returns 500**:
+The IPP NetworkPolicy admits only gateways in `openshift-ingress`. The script adds
+`local-gateway-to-payload-processing` for the gateway in `istio-system`; check it exists.
+
+**maas-api crash-loops with "gateway service not found"**:
+maas-api needs a gateway Service on port 443. The script's Gateway has an HTTPS listener for that.
 
 **Internal model stays Pending**:
 The llm-d simulator pod may take a minute to start. Check:
@@ -264,9 +286,9 @@ kubectl exec -n maas-system deployment/maas-api -- curl -sk \
   -H 'X-MaaS-Group: ["system:authenticated"]' \
   -H "Content-Type: application/json" -d '{}' | jq .
 
-# Kuadrant policies (generated by MaaS controller)
-kubectl get authpolicies -A -o wide
-kubectl describe authpolicy maas-auth-llm-katan-openai -n llm
+# Kuadrant policies (generated by MaaS controller: one gateway AuthPolicy, one TokenRateLimitPolicy per model)
+kubectl get authpolicies,tokenratelimitpolicies -A -o wide
+kubectl describe authpolicy maas-gateway-auth -n istio-system
 
 # Istio networking (generated by ExternalModel controller)
 kubectl get serviceentries,destinationrules -A
@@ -336,7 +358,7 @@ deployment. The cluster, Istio, Kuadrant, and all CRDs stay untouched.
 | cert-manager (3 pods) | ~100m | ~256Mi |
 | MaaS (api + controller) | ~60m | ~640Mi |
 | PostgreSQL | ~100m | ~512Mi |
-| KServe (3 pods) | ~100m | ~384Mi |
+| KServe LLMIS controller + LWS | ~100m | ~384Mi |
 | IPP (payload-processing) | ~100m | ~128Mi |
 | llm-d simulator | ~100m | ~256Mi |
 | **Total** | **~1.5 CPU** | **~4Gi** |

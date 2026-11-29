@@ -116,7 +116,7 @@ echo -e "  $ curl http://gateway/llm-internal/sim-internal/v1/chat/completions"
 RESP=$(curl -s --max-time 15 http://localhost:19090/llm-internal/sim-internal/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"facebook/opt-125m","messages":[{"role":"user","content":"Tell me something"}],"max_tokens":20}')
+  -d '{"model":"test/sim-echo","messages":[{"role":"user","content":"Tell me something"}],"max_tokens":20}')
 
 echo -e "  ${GREEN}→ $(echo "$RESP" | jq -r '.choices[0].message.content')${NC}"
 echo ""

@@ -27,12 +27,13 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-maas-local}"
 ISTIO_VERSION="${ISTIO_VERSION:-1.29.2}"  # needs Envoy >=1.37 for ext_proc FULL_DUPLEX fix (envoy#41654)
-KUADRANT_VERSION="${KUADRANT_VERSION:-1.3.1}"  # matches MaaS install-dependencies.sh
+KUADRANT_VERSION="${KUADRANT_VERSION:-1.4.2}"  # the community Kuadrant scripts/setup-shared-deps.sh installs
 CERTMANAGER_VERSION="${CERTMANAGER_VERSION:-1.17.2}"
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-1.3.0}"
 MAAS_NAMESPACE="${MAAS_NAMESPACE:-maas-system}"
 GATEWAY_NAMESPACE="${GATEWAY_NAMESPACE:-istio-system}"
 SUBSCRIPTION_NAMESPACE="models-as-a-service"
+MAAS_GATEWAY_HOST="${MAAS_GATEWAY_HOST:-maas.kind.local}"
 
 MAAS_API_IMAGE="${MAAS_API_IMAGE:-quay.io/opendatahub/maas-api:latest}"
 MAAS_CONTROLLER_IMAGE="${MAAS_CONTROLLER_IMAGE:-quay.io/opendatahub/maas-controller:latest}"
@@ -46,8 +47,12 @@ IPP_REPO="${IPP_REPO:-$(cd "$PROJECT_ROOT/../ai-gateway-payload-processing" 2>/d
 
 # KServe (for LLMInferenceService / internal models)
 KSERVE_VERSION="${KSERVE_VERSION:-v0.15.2}"
-KSERVE_COMMIT="47894470ea49"  # opendatahub fork commit pinned in maas-controller go.mod
-LLMISVC_IMAGE="quay.io/opendatahub/odh-kserve-llmisvc-controller:odh-stable"
+# The opendatahub-io/kserve commit that maas-controller/go.mod replaces kserve with. The LLMIS CRDs, the
+# llmisvc manifests and the controller image all come from it, so they agree on the API versions.
+KSERVE_COMMIT="${KSERVE_COMMIT:-$(sed -n 's|^replace github.com/kserve/kserve => github.com/opendatahub-io/kserve v0\.0\.0-[0-9]*-\([0-9a-f]*\)$|\1|p' "$PROJECT_ROOT/maas-controller/go.mod")}"
+KSERVE_CLONE="${KSERVE_CLONE:-/tmp/opendatahub-kserve}"
+LWS_VERSION="${LWS_VERSION:-v0.6.2}"  # as in KServe test/scripts/kind/setup-odh-xks.sh
+LLMISVC_IMAGE="${LLMISVC_IMAGE:-}"  # set by ensure_kserve_clone unless given
 
 ARCH="$(uname -m)"
 # Docker platform string (arm64 stays arm64, x86_64 becomes amd64)
@@ -94,6 +99,23 @@ ensure_ipp_repo() {
       || git -C "$IPP_REPO" fetch origin
     git -C "$IPP_REPO" checkout "$PAYLOAD_PROCESSING_COMMIT"
   fi
+}
+
+# Checks out KSERVE_COMMIT in KSERVE_CLONE, moving an existing clone if needed, and resolves LLMISVC_IMAGE:
+# ODH publishes the llmisvc controller tagged with the full commit SHA.
+ensure_kserve_clone() {
+  local full
+  full=$(gh api "repos/opendatahub-io/kserve/commits/${KSERVE_COMMIT}" --jq .sha)
+  if [[ ! -d "$KSERVE_CLONE/.git" ]]; then
+    git init -q "$KSERVE_CLONE"
+    git -C "$KSERVE_CLONE" remote add origin https://github.com/opendatahub-io/kserve.git
+  fi
+  if [[ "$(git -C "$KSERVE_CLONE" rev-parse HEAD 2>/dev/null)" != "$full" ]]; then
+    echo "  Checking out opendatahub-io/kserve ${full:0:12}..."
+    git -C "$KSERVE_CLONE" fetch -q --depth 1 origin "$full"
+    git -C "$KSERVE_CLONE" checkout -q --detach FETCH_HEAD
+  fi
+  LLMISVC_IMAGE="${LLMISVC_IMAGE:-quay.io/opendatahub/odh-kserve-llmisvc-controller:${full}}"
 }
 
 # ─── Argument parsing ───────────────────────────────────────────────────────
@@ -205,7 +227,9 @@ if [[ "$ACTION" == "validate" ]]; then
 
   # Pods
   echo -e "${BOLD}Pods${NC}"
-  _check "All pods running" '[[ $(kubectl get pods -A --no-headers | grep -v Running | grep -v Completed | wc -l) -eq 0 ]]'
+  # Job pods (the key-cleanup CronJob) come and go; judge them by their Job, not their phase.
+  _check "All pods running" '[[ $(kubectl get pods -A -o json | jq "[.items[] | select((.metadata.ownerReferences // [])[0].kind != \"Job\") | select(.status.phase != \"Running\" and .status.phase != \"Succeeded\")] | length") -eq 0 ]]'
+  _check "Key cleanup jobs succeed" '[[ $(kubectl get jobs -n $MAAS_NAMESPACE -o json | jq "[.items[] | select((.status.failed // 0) > 0)] | length") -eq 0 ]]'
   _check "maas-api ready" 'kubectl get deployment maas-api -n $MAAS_NAMESPACE -o jsonpath="{.status.readyReplicas}" | grep -q 1'
   _check "maas-controller ready" 'kubectl get deployment maas-controller -n $MAAS_NAMESPACE -o jsonpath="{.status.readyReplicas}" | grep -q 1'
   _check "payload-processing (IPP) ready" 'kubectl get deployment payload-processing -n $GATEWAY_NAMESPACE -o jsonpath="{.status.readyReplicas}" | grep -q 1'
@@ -215,10 +239,13 @@ if [[ "$ACTION" == "validate" ]]; then
   # CRDs
   echo ""
   echo -e "${BOLD}MaaS Resources${NC}"
-  _check "ExternalModel Ready" '[[ "$(kubectl get maasmodelref llm-katan-openai -n llm -o jsonpath="{.status.phase}")" == "Ready" ]]'
+  if [[ "${LOCAL_EXTERNAL_MODEL:-false}" == "true" ]]; then
+    _check "ExternalModel Ready" '[[ "$(kubectl get maasmodelref llm-katan-openai -n llm -o jsonpath="{.status.phase}")" == "Ready" ]]'
+  fi
   _check "LLMInferenceService exists" 'kubectl get llminferenceservice sim-internal -n llm-internal'
   _check "Subscription Active" '[[ "$(kubectl get maassubscription simulator-subscription -n models-as-a-service -o jsonpath="{.status.phase}")" == "Active" ]]'
-  _check "AuthPolicies created" '[[ $(kubectl get authpolicies -A --no-headers | wc -l) -ge 2 ]]'
+  # MaaS renders one gateway AuthPolicy; per-model AuthPolicies are gone.
+  _check "Gateway AuthPolicy accepted" 'kubectl get authpolicy maas-gateway-auth -n $GATEWAY_NAMESPACE -o jsonpath="{.status.conditions[?(@.type==\"Accepted\")].status}" | grep -q True'
 
   # Inference
   echo ""
@@ -244,12 +271,13 @@ if [[ "$ACTION" == "validate" ]]; then
 
   TOTAL=$((TOTAL + 1))
   MODELS=$(curl -s --max-time 5 http://localhost:19090/v1/models -H "Authorization: Bearer $API_KEY" | jq -r '.data[].id' 2>/dev/null | sort | tr '\n' ',' | sed 's/,$//')
-  if [[ "$MODELS" == *"llm-katan-openai"* ]]; then
+  if [[ "$MODELS" == *"/models/test/sim-echo"* ]] && { [[ "${LOCAL_EXTERNAL_MODEL:-false}" != "true" ]] || [[ "$MODELS" == *"llm-katan-openai"* ]]; }; then
     ok "List models: $MODELS"; PASS=$((PASS + 1))
   else
     fail "List models: ${MODELS:-no response}"
   fi
 
+  if [[ "${LOCAL_EXTERNAL_MODEL:-false}" == "true" ]]; then
   TOTAL=$((TOTAL + 1))
   EXT_RESP=$(curl -s --max-time 15 http://localhost:19090/llm/llm-katan-openai/v1/chat/completions \
     -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
@@ -259,11 +287,12 @@ if [[ "$ACTION" == "validate" ]]; then
   else
     fail "External model inference: ${EXT_RESP:-no response}"
   fi
+  fi
 
   TOTAL=$((TOTAL + 1))
   INT_RESP=$(curl -s --max-time 15 http://localhost:19090/llm-internal/sim-internal/v1/chat/completions \
     -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
-    -d '{"model":"facebook/opt-125m","messages":[{"role":"user","content":"validate"}],"max_tokens":5}' 2>/dev/null)
+    -d '{"model":"test/sim-echo","messages":[{"role":"user","content":"validate"}],"max_tokens":5}' 2>/dev/null)
   if echo "$INT_RESP" | jq -e '.choices[0].message.content' &>/dev/null; then
     ok "Internal model inference (llm-d sim): $(echo "$INT_RESP" | jq -r .model)"; PASS=$((PASS + 1))
   else
@@ -293,12 +322,14 @@ if [[ "$ACTION" == "validate" ]]; then
   echo ""
   echo -e "${BOLD}TLS${NC}"
   _check "maas-api cert (cert-manager CA)" 'kubectl get secret maas-api-serving-cert -n $MAAS_NAMESPACE'
-  TOTAL=$((TOTAL + 1))
-  DR_TLS=$(kubectl get dr llm-katan-openai -n llm -o jsonpath='{.spec.trafficPolicy.tls}' 2>/dev/null)
-  if echo "$DR_TLS" | grep -q '"mode":"SIMPLE"' && ! echo "$DR_TLS" | grep -q 'insecureSkipVerify'; then
-    ok "External model TLS: SIMPLE, no insecureSkipVerify"; PASS=$((PASS + 1))
-  else
-    fail "External model TLS: $DR_TLS"
+  if [[ "${LOCAL_EXTERNAL_MODEL:-false}" == "true" ]]; then
+    TOTAL=$((TOTAL + 1))
+    DR_TLS=$(kubectl get dr llm-katan-openai -n llm -o jsonpath='{.spec.trafficPolicy.tls}' 2>/dev/null || true)
+    if echo "$DR_TLS" | grep -q '"mode":"SIMPLE"' && ! echo "$DR_TLS" | grep -q 'insecureSkipVerify'; then
+      ok "External model TLS: SIMPLE, no insecureSkipVerify"; PASS=$((PASS + 1))
+    else
+      fail "External model TLS: $DR_TLS"
+    fi
   fi
 
   pkill -f "port-forward.*19090" 2>/dev/null || true
@@ -460,11 +491,16 @@ if [[ ${#MISSING[@]} -gt 0 ]]; then
 fi
 ok "Tools: kind, kubectl, kustomize, helm, jq"
 
-# istioctl — install inline if missing
-if ! command -v istioctl &>/dev/null; then
-  warn "istioctl not found, installing ${ISTIO_VERSION}..."
-  curl -sL https://istio.io/downloadIstio | ISTIO_VERSION="$ISTIO_VERSION" sh -
-  export PATH="$PWD/istio-${ISTIO_VERSION}/bin:$PATH"
+# istioctl installs the Istio it was built for, so a different istioctl on PATH means a different
+# Envoy. Use ISTIO_VERSION exactly, downloading it into a cache if needed.
+if [[ "$(istioctl version --remote=false 2>/dev/null)" != "$ISTIO_VERSION" ]]; then
+  _istio_dir="${HOME}/.cache/maas-local/istio-${ISTIO_VERSION}"
+  if [[ ! -x "$_istio_dir/bin/istioctl" ]]; then
+    warn "installing istioctl ${ISTIO_VERSION}..."
+    mkdir -p "$(dirname "$_istio_dir")"
+    (cd "$(dirname "$_istio_dir")" && curl -sL https://istio.io/downloadIstio | ISTIO_VERSION="$ISTIO_VERSION" sh - >/dev/null)
+  fi
+  export PATH="$_istio_dir/bin:$PATH"
 fi
 ok "istioctl: $(istioctl version --remote=false 2>/dev/null || echo "$ISTIO_VERSION")"
 
@@ -658,6 +694,32 @@ EOF
     -n "$MAAS_NAMESPACE" --timeout=60s
   ok "TLS certificate created for maas-api (CA chain)"
 fi
+
+# The xKS overlays issue every serving cert from ClusterIssuer rhai-ca-issuer, which RHAI clusters
+# provide. Back it with the MaaS root CA so Authorino, which trusts maas-ca-bundle, accepts them.
+# KServe's llmisvc controller signs workload certs itself from cert-manager/opendatahub-ca.
+# The key-cleanup CronJob mounts ConfigMap openshift-service-ca.crt, which only OpenShift creates and
+# the xKS overlay does not replace; give it the CA that signs maas-api's serving cert.
+if ! kubectl get clusterissuer rhai-ca-issuer &>/dev/null; then
+  kubectl get secret maas-root-ca -n "$MAAS_NAMESPACE" -o json \
+    | jq '{apiVersion: "v1", kind: "Secret", type: "kubernetes.io/tls",
+           metadata: {name: "opendatahub-ca", namespace: "cert-manager"},
+           data: {"tls.crt": .data["tls.crt"], "tls.key": .data["tls.key"], "ca.crt": .data["ca.crt"]}}' \
+    | kubectl apply -f -
+  kubectl apply -f - <<EOF
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: rhai-ca-issuer
+spec:
+  ca:
+    secretName: opendatahub-ca
+EOF
+  ok "ClusterIssuer rhai-ca-issuer backed by the MaaS root CA"
+fi
+kubectl create configmap openshift-service-ca.crt -n "$MAAS_NAMESPACE" \
+  --from-literal=service-ca.crt="$(kubectl get secret maas-root-ca -n "$MAAS_NAMESPACE" -o jsonpath='{.data.ca\.crt}' | base64 -d)" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 # ─── Step 5: Kuadrant ──────────────────────────────────────────────────────
 
@@ -853,12 +915,11 @@ fi
 
 step "Installing MaaS + KServe CRDs"
 
-# Stub OpenShift CRDs — controllers watch these and crash-loop without them on Kind.
-# maas-controller: Authentication.config.openshift.io (Tenant reconciler)
-# kserve-controller: Route.route.openshift.io (InferenceGraph)
-for stub_crd in \
-  "authentications.config.openshift.io:Authentication:AuthenticationList" \
-  "routes.route.openshift.io:Route:RouteList"; do
+# Stub OpenShift CRDs that controllers watch and crash-loop without on Kind.
+# llmisvc-controller (opendatahub fork): Route.route.openshift.io. No Authentication stub: the xKS
+# maas-controller has no RBAC for it, and its presence makes the controller watch it and stall.
+stub_crds=("routes.route.openshift.io:Route:RouteList")
+for stub_crd in "${stub_crds[@]}"; do
   crd_name="${stub_crd%%:*}"
   rest="${stub_crd#*:}"
   kind_name="${rest%%:*}"
@@ -906,11 +967,13 @@ fi
 if kubectl get crd llminferenceservices.serving.kserve.io &>/dev/null; then
   ok "KServe CRDs already installed"
 else
-  kubectl apply --server-side -f \
-    "https://raw.githubusercontent.com/opendatahub-io/kserve/${KSERVE_COMMIT}/config/crd/full/serving.kserve.io_llminferenceservices.yaml"
-  kubectl apply --server-side -f \
-    "https://raw.githubusercontent.com/opendatahub-io/kserve/${KSERVE_COMMIT}/config/crd/full/serving.kserve.io_llminferenceserviceconfigs.yaml"
-  kubectl wait --for=condition=Established crd/llminferenceservices.serving.kserve.io --timeout=60s
+  ensure_kserve_clone
+  kustomize build "$KSERVE_CLONE/config/crd/full/llmisvc" | kubectl apply --server-side -f -
+  # A CRD created a moment ago has no status yet, and kubectl wait errors out instead of waiting.
+  for _ in 1 2 3 4 5; do
+    kubectl wait --for=condition=Established crd/llminferenceservices.serving.kserve.io --timeout=60s 2>/dev/null && break
+    sleep 2
+  done
   ok "KServe CRDs installed"
 fi
 
@@ -918,59 +981,51 @@ fi
 
 step "Installing KServe (model serving)"
 
-if kubectl get deployment kserve-controller-manager -n kserve &>/dev/null; then
-  ok "KServe already installed"
-else
-  # Install vanilla KServe (provides base controller, CRDs, webhooks)
-  "$PROJECT_ROOT/scripts/installers/install-kserve.sh"
-
-  # Scale down kserve-controller-manager — the opendatahub fork image watches
-  # Route.route.openshift.io for InferenceGraph, which crash-loops on non-OpenShift
-  # clusters. We only need LLMInferenceService, handled by llmisvc-controller-manager.
-  kubectl scale deployment/kserve-controller-manager --replicas=0 -n kserve
-  ok "KServe installed (main controller scaled to 0 — llmisvc-controller handles LLMInferenceService)"
-fi
-
-# LLMInferenceService controller — separate binary in the opendatahub kserve fork
-if kubectl get deployment llmisvc-controller-manager -n kserve &>/dev/null; then
+# The odh-xks overlay is KServe's supported non-OpenShift install of the llmisvc controller (CRDs,
+# RBAC, cert-manager certificates). KServe's own kind CI uses it (test/scripts/kind/setup-odh-xks.sh).
+KSERVE_NAMESPACE="${KSERVE_NAMESPACE:-opendatahub}"
+if kubectl get deployment llmisvc-controller-manager -n "$KSERVE_NAMESPACE" &>/dev/null; then
   ok "LLMIS controller already installed"
 else
-  # Clone opendatahub kserve fork to get the deployment manifests
-  KSERVE_CLONE="/tmp/opendatahub-kserve"
-  if [[ ! -d "$KSERVE_CLONE" ]]; then
-    echo "  Cloning opendatahub-io/kserve..."
-    gh repo clone opendatahub-io/kserve "$KSERVE_CLONE" -- --depth 1 2>&1 | tail -1
+  ensure_kserve_clone
+  # The overlay needs the kustomize version KServe pins; MaaS manifests stay on the system kustomize.
+  _kz_version=$(sed -n 's/^KUSTOMIZE_VERSION=//p' "$KSERVE_CLONE/kserve-deps.env")
+  _kz="${HOME}/.cache/maas-local/kustomize-${_kz_version}"
+  if [[ ! -x "$_kz" ]]; then
+    mkdir -p "$(dirname "$_kz")"
+    curl -sSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${_kz_version}/kustomize_${_kz_version}_$(uname -s | tr '[:upper:]' '[:lower:]')_${DOCKER_PLATFORM#linux/}.tar.gz" \
+      | tar -xz -C "$(dirname "$_kz")" kustomize
+    mv "$(dirname "$_kz")/kustomize" "$_kz"
   fi
 
-  # Build arm64 image if needed
-  if [[ "$ARCH" == "arm64" ]]; then
-    echo "  Building llmisvc-controller for arm64..."
-    (cd "$KSERVE_CLONE" && docker buildx build --platform "$DOCKER_PLATFORM" --load \
-      -f llmisvc-controller.Dockerfile \
-      -t "$LLMISVC_IMAGE" . 2>&1 | tail -3)
-    kind load docker-image "$LLMISVC_IMAGE" --name "$KIND_CLUSTER_NAME"
-  fi
+  # LeaderWorkerSet: the llmisvc controller watches it.
+  kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/${LWS_VERSION}/manifests.yaml" >/dev/null
+  kubectl wait deploy/lws-controller-manager -n lws-system --for=condition=available --timeout=300s
 
-  # Deploy the llmisvc controller via kustomize (this also installs CRDs for LLMInferenceServiceConfig)
-  kustomize build "$KSERVE_CLONE/config/llmisvc/" | kubectl apply --server-side -f - 2>&1 | tail -5
-  kubectl rollout status deployment/llmisvc-controller-manager -n kserve --timeout=120s
+  # The overlay issues from ClusterIssuer opendatahub-ca-issuer and mounts the CA from odh-ca-bundle.
+  # Both use the MaaS root CA, so Authorino and the gateway trust one chain.
+  kubectl apply -f - <<EOF
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: opendatahub-ca-issuer
+spec:
+  ca:
+    secretName: opendatahub-ca
+EOF
+  kubectl create namespace "$KSERVE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+  for _ns in "$KSERVE_NAMESPACE" "$GATEWAY_NAMESPACE"; do
+    kubectl create configmap odh-ca-bundle -n "$_ns" \
+      --from-literal=ca.crt="$(kubectl get secret maas-root-ca -n "$MAAS_NAMESPACE" -o jsonpath='{.data.ca\.crt}' | base64 -d)" \
+      --dry-run=client -o yaml | kubectl apply -f -
+  done
 
-  # Apply LLMInferenceServiceConfig templates AFTER the CRD and webhook are ready.
-  # These templates tell the LLMIS controller how to create pods, routes, etc.
-  kubectl wait --for=condition=Established crd/llminferenceserviceconfigs.serving.kserve.io --timeout=30s
-  echo "  Waiting for LLMIS webhook to be ready..."
-  _retries=0
-  while [[ $_retries -lt 12 ]]; do
-    if kubectl apply -f "$KSERVE_CLONE/config/llmisvcconfig/config-llm-template.yaml" -n kserve 2>/dev/null; then
-      break
-    fi
-    sleep 5
-    _retries=$((_retries + 1))
-  done
-  for f in "$KSERVE_CLONE"/config/llmisvcconfig/config-*.yaml; do
-    kubectl apply -f "$f" -n kserve
-  done
-  ok "LLMIS controller installed"
+  "$_kz" build "$KSERVE_CLONE/config/overlays/odh-xks" \
+    | sed "s|image: kserve/llmisvc-controller:latest|image: ${LLMISVC_IMAGE}|" \
+    | kubectl apply --server-side --force-conflicts -f - 2>&1 | tail -3
+  kubectl set image deployment/llmisvc-controller-manager -n "$KSERVE_NAMESPACE" manager="$LLMISVC_IMAGE" >/dev/null
+  kubectl rollout status deployment/llmisvc-controller-manager -n "$KSERVE_NAMESPACE" --timeout=300s
+  ok "LLMIS controller installed (odh-xks, ${LLMISVC_IMAGE##*:})"
 fi
 
 # ─── Step 8: Gateway ───────────────────────────────────────────────────────
@@ -980,7 +1035,43 @@ step "Creating Gateway"
 if kubectl get gateway maas-default-gateway -n "$GATEWAY_NAMESPACE" &>/dev/null; then
   ok "Gateway already exists"
 else
+  # maas-api resolves the gateway through a Service port 443 (cmd/main.go), as on the product
+  # Gateway (deployment/base/networking/maas/maas-gateway-api.yaml), so serve HTTPS as well.
   kubectl apply -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: maas-gateway-options
+  namespace: ${GATEWAY_NAMESPACE}
+data:
+  deployment: |
+    spec:
+      template:
+        spec:
+          volumes:
+          - name: odh-ca-bundle
+            configMap:
+              name: odh-ca-bundle
+          containers:
+          - name: istio-proxy
+            volumeMounts:
+            - name: odh-ca-bundle
+              mountPath: /var/run/secrets/opendatahub
+              readOnly: true
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: maas-gateway-tls
+  namespace: ${GATEWAY_NAMESPACE}
+spec:
+  secretName: maas-gateway-tls
+  dnsNames:
+  - ${MAAS_GATEWAY_HOST}
+  issuerRef:
+    name: rhai-ca-issuer
+    kind: ClusterIssuer
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -988,6 +1079,12 @@ metadata:
   namespace: ${GATEWAY_NAMESPACE}
 spec:
   gatewayClassName: istio
+  # Mounts the CA that signs the LLMIS workload certs, so the gateway can verify them.
+  infrastructure:
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: maas-gateway-options
   listeners:
   - name: http
     port: 80
@@ -995,6 +1092,18 @@ spec:
     allowedRoutes:
       namespaces:
         from: Same
+  - name: https
+    hostname: ${MAAS_GATEWAY_HOST}
+    port: 443
+    protocol: HTTPS
+    allowedRoutes:
+      namespaces:
+        from: Same
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: maas-gateway-tls
 EOF
 
   echo "  Waiting for Gateway to be programmed..."
@@ -1003,6 +1112,9 @@ EOF
     warn "Gateway not programmed after 120s (continuing...)"
   ok "Gateway created in ${GATEWAY_NAMESPACE}"
 fi
+# Model HTTPRoutes live in the model namespaces. Allow them the way deploy.sh does.
+ALLOWED_ROUTE_NAMESPACES="${ALLOWED_ROUTE_NAMESPACES:-${GATEWAY_NAMESPACE},${MAAS_NAMESPACE},llm,llm-internal}" \
+  patch_gateway_allowed_routes maas-default-gateway "$GATEWAY_NAMESPACE"
 
 # Configure Istio networking for Kind:
 # 1. Permissive mTLS — maas-api pods don't have sidecars
@@ -1105,7 +1217,9 @@ cat > "$TEMP_DIR/params.env" <<EOF
 maas-api-image=${MAAS_API_IMAGE}
 maas-controller-image=${MAAS_CONTROLLER_IMAGE}
 payload-processing-image=${IPP_IMAGE}
-maas-api-key-cleanup-image=docker.io/curlimages/curl:latest
+namespace=${MAAS_NAMESPACE}
+gateway-namespace=${GATEWAY_NAMESPACE}
+maas-api-key-cleanup-image=registry.access.redhat.com/ubi9/ubi-minimal:9.7
 EOF
 
 # Create a live maas-parameters ConfigMap with image values consumed by
@@ -1120,11 +1234,14 @@ configMapGenerator:
 - envs:
   - params.env
   name: maas-parameters
+  behavior: merge
 generatorOptions:
   disableNameSuffixHash: true
 
+# The xKS overlay is the supported non-OpenShift install: cert-manager Certificates instead of
+# service-ca, no monitoring objects, no OpenShift-only RBAC.
 resources:
-  - deployment/base/maas-controller/default
+  - deployment/base/maas-controller/overlays/xks
 
 patches:
   - target:
@@ -1188,6 +1305,17 @@ else
   warn "maas-api deployment was not created by maas-controller"
 fi
 
+# main defaults tenants to praxis payload processing, which needs the AI gateway controller.
+# LOCAL_PAYLOAD_PROCESSING=ipp (the default here) selects the IPP that maas-controller deploys itself.
+if [[ "${LOCAL_PAYLOAD_PROCESSING:-ipp}" == "ipp" ]]; then
+  for _i in $(seq 1 24); do
+    kubectl get maastenantconfig default-tenant -n "$SUBSCRIPTION_NAMESPACE" &>/dev/null && break
+    sleep 5
+  done
+  kubectl annotate maastenantconfig default-tenant -n "$SUBSCRIPTION_NAMESPACE" \
+    maas.opendatahub.io/payload-processing-type=ipp --overwrite
+fi
+
 echo "  Waiting for controller to reconcile payload-processing..."
 for _i in $(seq 1 36); do
   kubectl get deployment payload-processing -n "$GATEWAY_NAMESPACE" &>/dev/null && break
@@ -1199,6 +1327,28 @@ if kubectl get deployment payload-processing -n "$GATEWAY_NAMESPACE" &>/dev/null
     -p='{"spec":{"template":{"metadata":{"annotations":{"sidecar.istio.io/inject":"false"}}}}}' 2>/dev/null || true
   kubectl rollout status deployment/payload-processing -n "$GATEWAY_NAMESPACE" --timeout=180s 2>/dev/null || \
     warn "payload-processing not ready yet"
+  # The rendered IPP NetworkPolicy admits only the openshift-ingress namespace
+  # (deployment/base/payload-processing/networking/networkpolicy.yaml), so a gateway in any other
+  # namespace gets 500 on every model request. Admit this gateway's pods as well.
+  kubectl apply -f - <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: local-gateway-to-payload-processing
+  namespace: ${GATEWAY_NAMESPACE}
+spec:
+  podSelector:
+    matchExpressions:
+    - key: app.kubernetes.io/name
+      operator: In
+      values: [payload-processing, payload-pre-processing]
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          gateway.networking.k8s.io/gateway-name: maas-default-gateway
+EOF
 else
   warn "payload-processing deployment was not created by maas-controller"
 fi
@@ -1217,7 +1367,11 @@ kubectl create namespace "$MODEL_NAMESPACE" --dry-run=client -o yaml | kubectl a
 kubectl create namespace "$INTERNAL_MODEL_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
 
 # ── External model (ExternalModel → llm-katan on AWS) ──
-if kubectl get externalmodel llm-katan-openai -n "$MODEL_NAMESPACE" &>/dev/null; then
+# maas.opendatahub.io ExternalModel is deprecated and the webhook rejects it; external models now
+# need inference.opendatahub.io objects and the AI gateway controller. Opt in with LOCAL_EXTERNAL_MODEL=true.
+if [[ "${LOCAL_EXTERNAL_MODEL:-false}" != "true" ]]; then
+  ok "External model fixture skipped (LOCAL_EXTERNAL_MODEL=true to deploy it)"
+elif kubectl get externalmodel llm-katan-openai -n "$MODEL_NAMESPACE" &>/dev/null; then
   ok "External model fixtures already deployed"
 else
   echo "  Deploying external model (llm-katan)..."
@@ -1271,7 +1425,7 @@ metadata:
 spec:
   model:
     uri: hf://placeholder/no-model
-    name: facebook/opt-125m
+    name: test/sim-echo
   storageInitializer:
     enabled: false
   replicas: 1
@@ -1284,15 +1438,22 @@ spec:
   template:
     containers:
       - name: main
-        image: "ghcr.io/llm-d/llm-d-inference-sim:v0.7.1"
+        # The ODH llmisvc template probes the workload over HTTPS with a cert it mounts.
+        # Echo mode makes every response checkable against its request. A model name that is not on
+        # Hugging Face keeps the sim on its built-in tokenizer instead of a render sidecar.
+        image: "ghcr.io/llm-d/llm-d-inference-sim:v0.9.0"
         command: ["/app/llm-d-inference-sim"]
         args:
         - --port
         - "8000"
         - --model
-        - facebook/opt-125m
+        - test/sim-echo
         - --mode
-        - random
+        - echo
+        - --ssl-certfile
+        - /var/run/kserve/tls/tls.crt
+        - --ssl-keyfile
+        - /var/run/kserve/tls/tls.key
         env:
           - name: POD_NAME
             valueFrom:
@@ -1334,6 +1495,12 @@ if kubectl get maassubscription simulator-subscription -n "$SUBSCRIPTION_NAMESPA
   ok "Subscriptions already deployed"
 else
   echo "  Deploying subscriptions and auth policies..."
+  # The external model is referenced only when its fixture is deployed.
+  _ext_sub_ref="" _ext_auth_ref=""
+  if [[ "${LOCAL_EXTERNAL_MODEL:-false}" == "true" ]]; then
+    _ext_sub_ref=$'    - name: llm-katan-openai\n      namespace: '"$MODEL_NAMESPACE"$'\n      tokenRateLimits:\n        - limit: 100\n          window: 1m'
+    _ext_auth_ref=$'    - name: llm-katan-openai\n      namespace: '"$MODEL_NAMESPACE"
+  fi
   kubectl apply -f - <<EOF
 apiVersion: maas.opendatahub.io/v1alpha1
 kind: MaaSSubscription
@@ -1346,11 +1513,7 @@ spec:
       - name: system:authenticated
     users: []
   modelRefs:
-    - name: llm-katan-openai
-      namespace: ${MODEL_NAMESPACE}
-      tokenRateLimits:
-        - limit: 100
-          window: 1m
+${_ext_sub_ref}
     - name: sim-internal
       namespace: ${INTERNAL_MODEL_NAMESPACE}
       tokenRateLimits:
@@ -1365,8 +1528,7 @@ metadata:
   namespace: ${SUBSCRIPTION_NAMESPACE}
 spec:
   modelRefs:
-    - name: llm-katan-openai
-      namespace: ${MODEL_NAMESPACE}
+${_ext_auth_ref}
     - name: sim-internal
       namespace: ${INTERNAL_MODEL_NAMESPACE}
   subjects:
@@ -1380,8 +1542,8 @@ fi
 # Wait for reconciliation
 echo "  Waiting for controller to reconcile fixtures..."
 sleep 20
-EXTERNAL_PHASE=$(kubectl get maasmodelref llm-katan-openai -n "$MODEL_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null)
-INTERNAL_PHASE=$(kubectl get maasmodelref sim-internal -n "$INTERNAL_MODEL_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null)
+EXTERNAL_PHASE=$(kubectl get maasmodelref llm-katan-openai -n "$MODEL_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+INTERNAL_PHASE=$(kubectl get maasmodelref sim-internal -n "$INTERNAL_MODEL_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
 [[ "$EXTERNAL_PHASE" == "Ready" ]] && ok "External model: Ready" || warn "External model: ${EXTERNAL_PHASE:-unknown}"
 [[ "$INTERNAL_PHASE" == "Ready" ]] && ok "Internal model: Ready" || warn "Internal model: ${INTERNAL_PHASE:-Pending (simulator pod may still be starting)}"
 
