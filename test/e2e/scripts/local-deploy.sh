@@ -1000,6 +1000,9 @@ else
 
   # LeaderWorkerSet: the llmisvc controller watches it.
   kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/${LWS_VERSION}/manifests.yaml" >/dev/null
+  # Its CPU request doesn't fit next to everything else on a 4-CPU node (KServe's kind setup does the same).
+  kubectl patch deployment lws-controller-manager -n lws-system --type=json \
+    -p='[{"op": "remove", "path": "/spec/template/spec/containers/0/resources/requests"}]' >/dev/null 2>&1 || true
   kubectl wait deploy/lws-controller-manager -n lws-system --for=condition=available --timeout=300s
 
   # The overlay issues from ClusterIssuer opendatahub-ca-issuer and mounts the CA from odh-ca-bundle.
@@ -1035,6 +1038,10 @@ step "Creating Gateway"
 if kubectl get gateway maas-default-gateway -n "$GATEWAY_NAMESPACE" &>/dev/null; then
   ok "Gateway already exists"
 else
+  # OpenShift's service CA in the gateway namespace is the MaaS root CA here (see rhai-ca-issuer).
+  kubectl create configmap openshift-service-ca.crt -n "$GATEWAY_NAMESPACE" \
+    --from-literal=service-ca.crt="$(kubectl get secret maas-root-ca -n "$MAAS_NAMESPACE" -o jsonpath='{.data.ca\.crt}' | base64 -d)" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   # maas-api resolves the gateway through a Service port 443 (cmd/main.go), as on the product
   # Gateway (deployment/base/networking/maas/maas-gateway-api.yaml), so serve HTTPS as well.
   kubectl apply -f - <<EOF
@@ -1044,19 +1051,39 @@ metadata:
   name: maas-gateway-options
   namespace: ${GATEWAY_NAMESPACE}
 data:
+  # odh-ca-bundle: the CA of the LLMIS workload certs. The service-account volume adds service-ca.crt
+  # the way OpenShift does, which the praxis ext_proc clusters and DestinationRules trust.
   deployment: |
     spec:
       template:
         spec:
+          automountServiceAccountToken: false
           volumes:
           - name: odh-ca-bundle
             configMap:
               name: odh-ca-bundle
+          - name: kube-api-access-openshift
+            projected:
+              sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - downwardAPI:
+                  items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]
+              - configMap:
+                  name: openshift-service-ca.crt
+                  items: [{key: service-ca.crt, path: service-ca.crt}]
           containers:
           - name: istio-proxy
             volumeMounts:
             - name: odh-ca-bundle
               mountPath: /var/run/secrets/opendatahub
+              readOnly: true
+            - name: kube-api-access-openshift
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
 ---
 apiVersion: cert-manager.io/v1
@@ -1305,9 +1332,46 @@ else
   warn "maas-api deployment was not created by maas-controller"
 fi
 
-# main defaults tenants to praxis payload processing, which needs the AI gateway controller.
-# LOCAL_PAYLOAD_PROCESSING=ipp (the default here) selects the IPP that maas-controller deploys itself.
-if [[ "${LOCAL_PAYLOAD_PROCESSING:-ipp}" == "ipp" ]]; then
+# main defaults tenants to praxis payload processing, which the AI gateway controller deploys.
+# LOCAL_PAYLOAD_PROCESSING=ipp (the default here) selects the IPP that maas-controller deploys itself;
+# praxis installs the AI gateway controller through deploy-aigc-companion.sh, as the group test does.
+LOCAL_PAYLOAD_PROCESSING="${LOCAL_PAYLOAD_PROCESSING:-ipp}"
+if [[ "$LOCAL_PAYLOAD_PROCESSING" == "praxis" ]]; then
+  # What OpenShift provides and AGC's manifests expect: the ServiceMonitor CRD, and service-ca
+  # serving certs for its metrics Service and the praxis Services (from the same CA as above).
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: servicemonitors.monitoring.coreos.com}
+spec:
+  group: monitoring.coreos.com
+  names: {kind: ServiceMonitor, listKind: ServiceMonitorList, plural: servicemonitors, singular: servicemonitor}
+  scope: Namespaced
+  versions:
+  - {name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}
+EOF
+  kubectl create namespace "${AI_GATEWAY_CONTROLLER_NAMESPACE:-opendatahub}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  for _cert in "${AI_GATEWAY_CONTROLLER_NAMESPACE:-opendatahub}/ai-gateway-controller-metrics" \
+               "$GATEWAY_NAMESPACE/payload-processing" "$GATEWAY_NAMESPACE/payload-pre-processing"; do
+    _ns="${_cert%%/*}" _svc="${_cert#*/}" _secret="${_cert#*/}-tls"
+    kubectl apply -f - >/dev/null <<EOF
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: ${_secret}, namespace: ${_ns}}
+spec:
+  secretName: ${_secret}
+  dnsNames: [${_svc}.${_ns}.svc, ${_svc}.${_ns}.svc.cluster.local]
+  issuerRef: {name: rhai-ca-issuer, kind: ClusterIssuer}
+EOF
+  done
+  # deploy-ai-gateway-controller.sh calls oc; kubectl takes the same arguments for everything it uses.
+  _oc_shim=$(mktemp -d)
+  ln -s "$(command -v kubectl)" "$_oc_shim/oc"
+  PATH="$_oc_shim:$PATH" AI_GATEWAY_CONTROLLER_IMAGE="${AI_GATEWAY_CONTROLLER_IMAGE:-quay.io/opendatahub/odh-ai-gateway-controller:odh-stable}" \
+    GATEWAY_NAMESPACE="$GATEWAY_NAMESPACE" DEPLOYMENT_NAMESPACE="${AI_GATEWAY_CONTROLLER_NAMESPACE:-opendatahub}" \
+    "$SCRIPT_DIR/deploy-aigc-companion.sh"
+  rm -rf "$_oc_shim"
+elif [[ "$LOCAL_PAYLOAD_PROCESSING" == "ipp" ]]; then
   for _i in $(seq 1 24); do
     kubectl get maastenantconfig default-tenant -n "$SUBSCRIPTION_NAMESPACE" &>/dev/null && break
     sleep 5
@@ -1321,7 +1385,9 @@ for _i in $(seq 1 36); do
   kubectl get deployment payload-processing -n "$GATEWAY_NAMESPACE" &>/dev/null && break
   sleep 5
 done
-if kubectl get deployment payload-processing -n "$GATEWAY_NAMESPACE" &>/dev/null; then
+if [[ "$LOCAL_PAYLOAD_PROCESSING" == "praxis" ]]; then
+  kubectl rollout status deployment/payload-processing -n "$GATEWAY_NAMESPACE" --timeout=180s
+elif kubectl get deployment payload-processing -n "$GATEWAY_NAMESPACE" &>/dev/null; then
   # Disable sidecar injection on payload-processing (IPP uses self-signed TLS for ext-proc).
   kubectl patch deployment payload-processing -n "$GATEWAY_NAMESPACE" --type=merge \
     -p='{"spec":{"template":{"metadata":{"annotations":{"sidecar.istio.io/inject":"false"}}}}}' 2>/dev/null || true

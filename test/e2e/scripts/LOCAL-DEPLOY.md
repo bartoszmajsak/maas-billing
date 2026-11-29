@@ -98,7 +98,7 @@ Kind cluster (maas-local)
 | `ISTIO_VERSION` | `1.29.2` | istioctl version used (downloaded into `~/.cache/maas-local` if PATH has another) |
 | `KUADRANT_VERSION` | `1.4.2` | Kuadrant Helm chart |
 | `KSERVE_COMMIT` | from `maas-controller/go.mod` | opendatahub-io/kserve commit for CRDs, manifests and the LLMIS controller image |
-| `LOCAL_PAYLOAD_PROCESSING` | `ipp` | Annotates the default MaasTenantConfig for the IPP |
+| `LOCAL_PAYLOAD_PROCESSING` | `ipp` | `ipp` annotates the default MaasTenantConfig for the IPP; `praxis` installs the AI gateway controller through `deploy-aigc-companion.sh` (`AI_GATEWAY_CONTROLLER_IMAGE`, default `odh-stable`) |
 | `LOCAL_EXTERNAL_MODEL` | `false` | Deploys the llm-katan external model fixture |
 | `MAAS_GATEWAY_HOST` | `maas.kind.local` | Hostname of the HTTPS listener and its certificate |
 | `ALLOWED_ROUTE_NAMESPACES` | gateway, MaaS, `llm`, `llm-internal` | Namespaces whose HTTPRoutes the Gateway admits |
@@ -117,7 +117,8 @@ Tokens for the gateway need the audience `https://kubernetes.default.svc`:
 | MaaS deploy mode | `deploy.sh --deployment-mode kustomize` (odh overlay) | `deployment/base/maas-controller/overlays/xks` (the supported non-OpenShift install) |
 | maas-api TLS | OpenShift service-ca auto-cert | cert-manager CA chain (`rhai-ca-issuer` backed by the MaaS root CA) |
 | Gateway listeners | HTTPS 443 | HTTP 80 and HTTPS 443 (`MAAS_GATEWAY_HOST`, default `maas.kind.local`) |
-| Payload processing | Praxis (default) or IPP | IPP (`LOCAL_PAYLOAD_PROCESSING=ipp`); Praxis needs the AI gateway controller |
+| Service CA | service-ca operator | cert-manager Certificates from the MaaS root CA; the gateway pod gets `service-ca.crt` in its service-account volume, as on OpenShift |
+| Payload processing | Praxis (default) or IPP | IPP by default; Praxis with `LOCAL_PAYLOAD_PROCESSING=praxis` |
 | Authorino CA trust | service-ca bundle in system trust store | Init container injects CA into SSL_CERT_FILE |
 | PostgreSQL | registry.redhat.io/rhel9/postgresql-16 | postgres:16-alpine |
 | LoadBalancer | Cloud provider / OpenShift router | MetalLB |
