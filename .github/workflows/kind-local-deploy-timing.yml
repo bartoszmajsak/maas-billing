@@ -13,9 +13,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3]
+        payload: [ipp, praxis]
+        run: [1, 2]
     env:
       GH_TOKEN: ${{ github.token }}
+      LOCAL_PAYLOAD_PROCESSING: ${{ matrix.payload }}
     steps:
       - uses: actions/checkout@v4
       - name: Runner
@@ -32,11 +34,16 @@ jobs:
       - name: Deploy
         run: |
           start=$(date +%s)
-          (while true; do sleep 30; docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' | grep maas-local >> /tmp/stats.log; done) &
-          ./test/e2e/scripts/local-deploy.sh 2>&1 | tee /tmp/deploy.log | grep -E '^\S*\[[0-9]+\]|✗|error' || true
+          (while true; do sleep 30; docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' >> /tmp/stats.log 2>&1; done) &
+          set +e
+          ./test/e2e/scripts/local-deploy.sh 2>&1 | awk '{ print strftime("%s"), $0; fflush() }' > /tmp/deploy.log
           rc=${PIPESTATUS[0]}
-          echo "deploy: $(( $(date +%s) - start ))s exit=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "peak: $(awk '{print $4}' /tmp/stats.log | sort -h | tail -1) mem, $(awk '{print $2}' /tmp/stats.log | sort -h | tail -1) cpu" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -e
+          echo "deploy ($LOCAL_PAYLOAD_PROCESSING): $(( $(date +%s) - start ))s exit=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          # seconds per script step, from the step headers
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/deploy.log | awk '$2 ~ /^\[[0-9]+\]$/ { if (prev) printf "%4ds %s\n", $1-t, prev; t=$1; $1=""; prev=$0 } END { if (prev) printf "%4ds %s\n", systime()-t, prev }' | tee -a "$GITHUB_STEP_SUMMARY"
+          grep maas-local /tmp/stats.log | sort -k3 -h | tail -1 | sed 's/^/peak: /' | tee -a "$GITHUB_STEP_SUMMARY" || true
+          grep -E '✗|error|Error' /tmp/deploy.log | tail -5 || true
           exit $rc
       - name: Validate
         run: |
