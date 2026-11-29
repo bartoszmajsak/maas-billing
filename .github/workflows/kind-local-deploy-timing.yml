@@ -1,0 +1,49 @@
+# Spike: time test/e2e/scripts/local-deploy.sh on a standard GitHub runner (parity-suite T1 feasibility).
+name: kind local-deploy timing
+on:
+  push:
+    branches: [spike/kind-timing]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner
+        run: |
+          echo "nproc=$(nproc) mem=$(free -g | awk '/Mem/{print $2}')G disk=$(df -h / | awk 'NR==2{print $4}')" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tools
+        run: |
+          start=$(date +%s)
+          curl -sSLo /usr/local/bin/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 && chmod +x /usr/local/bin/kind
+          curl -sSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.7.1/kustomize_v5.7.1_linux_amd64.tar.gz | tar -xz -C /usr/local/bin kustomize
+          kind version; kustomize version; helm version --short; kubectl version --client
+          echo "tools: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Deploy
+        run: |
+          start=$(date +%s)
+          (while true; do sleep 30; docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' | grep maas-local >> /tmp/stats.log; done) &
+          ./test/e2e/scripts/local-deploy.sh 2>&1 | tee /tmp/deploy.log | grep -E '^\S*\[[0-9]+\]|✗|error' || true
+          rc=${PIPESTATUS[0]}
+          echo "deploy: $(( $(date +%s) - start ))s exit=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "peak: $(awk '{print $4}' /tmp/stats.log | sort -h | tail -1) mem, $(awk '{print $2}' /tmp/stats.log | sort -h | tail -1) cpu" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Validate
+        run: |
+          start=$(date +%s)
+          ./test/e2e/scripts/local-deploy.sh --validate
+          echo "validate: $(( $(date +%s) - start ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Logs on failure
+        if: failure()
+        run: |
+          tail -80 /tmp/deploy.log || true
+          kubectl get pods -A || true
