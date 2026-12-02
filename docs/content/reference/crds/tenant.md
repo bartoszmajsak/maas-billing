@@ -152,7 +152,19 @@ spec:
 | Field | Type | Description |
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of: `Pending`, `Active`, `Degraded`, `Failed` |
-| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded` |
+| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+
+### IPPResponseModesApplied
+
+Reports the `ext_proc.ipp` response modes in the tenant's `payload-processing` EnvoyFilter (see [IPP response translation](../../install/external-model-setup.md#ipp-response-translation-opt-in)). It is set only while maas-controller applies that EnvoyFilter; when another controller owns it, the condition is absent. `Ready`, `Degraded` and the phase ignore it.
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `ResponseProcessingOff` | `ext_proc.ipp` is off the response path (`SKIP`/`NONE`/`SKIP`): no profile in the plugins ConfigMap has a response plugin |
+| `True` | `ResponseProcessingOn` | `ext_proc.ipp` processes responses; the message says why |
+| `False` | `EnvoyFilterUnmanaged` | The EnvoyFilter has `opendatahub.io/managed=false`, so the controller applies neither its response modes nor filter order changes; the message has the command that removes the annotation |
+
+A change of status or reason also records an event on the `MaasTenantConfig`. The condition keeps its last value while the platform reconcile doesn't get that far: management state `Unmanaged` or `Removed`, a failing gateway auth policy, or a controller version that doesn't set it (after a downgrade).
 
 ### Print Columns
 
