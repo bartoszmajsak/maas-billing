@@ -14,8 +14,8 @@ Contract under test:
     "-per-" and "," becomes "-".
   - The limit's predicate matches auth.identity.selected_subscription_key
     against every subscription in the group, keys sorted:
-      one member:  <clause> && !request.path.endsWith("/v1/models")
-      N members:   (<clause> || <clause>) && !request.path.endsWith("/v1/models")
+      one member:  <clause> && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))
+      N members:   (<clause> || <clause>) && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))
   - Counters are [selected_subscription_key, userid], so subscriptions sharing
     a limit keep independent budgets, as do users on one subscription.
   - A subscription at an existing rate adds a predicate clause, not a limit.
@@ -85,7 +85,7 @@ DEFAULT_GATEWAY_NAME = os.environ.get("GATEWAY_NAME", "maas-default-gateway")
 
 SUBSCRIPTION_KEY = "auth.identity.selected_subscription_key"
 USERID = "auth.identity.userid"
-MODELS_EXEMPTION = '!request.path.endsWith("/v1/models")'
+MODELS_EXEMPTION = '!(request.method == "GET" && request.url_path.endsWith("/v1/models"))'
 _CLAUSE_RE = re.compile(r'auth\.identity\.selected_subscription_key == "([^"]+)"')
 
 TRLP_SYNC_TIMEOUT = 180
@@ -468,7 +468,7 @@ class TestExpectedShapeHelpers:
     def test_single_member_predicate_is_unchanged(self):
         """A group of one renders exactly the per-subscription predicate main had."""
         assert _expected_predicate(["ns/a@llm/m"]) == (
-            'auth.identity.selected_subscription_key == "ns/a@llm/m" && !request.path.endsWith("/v1/models")'
+            'auth.identity.selected_subscription_key == "ns/a@llm/m" && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))'
         )
 
     def test_multi_member_predicate_is_sorted_or(self):
@@ -476,7 +476,7 @@ class TestExpectedShapeHelpers:
         assert predicate == (
             '(auth.identity.selected_subscription_key == "ns/a@llm/m"'
             ' || auth.identity.selected_subscription_key == "ns/b@llm/m")'
-            ' && !request.path.endsWith("/v1/models")'
+            ' && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))'
         )
         assert _limit_members({"when": [{"predicate": predicate}]}) == {"ns/a@llm/m", "ns/b@llm/m"}
 

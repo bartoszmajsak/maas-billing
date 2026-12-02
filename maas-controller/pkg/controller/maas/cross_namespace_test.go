@@ -568,7 +568,7 @@ func TestMaaSSubscriptionReconciler_DuplicateNameIsolation(t *testing.T) {
 
 	keyA := `auth.identity.selected_subscription_key == "` + namespaceA + "/" + subscriptionName + "@" + modelNamespace + "/" + modelName + `"`
 	keyB := `auth.identity.selected_subscription_key == "` + namespaceB + "/" + subscriptionName + "@" + modelNamespace + "/" + modelName + `"`
-	expectedPred := "(" + keyA + " || " + keyB + `) && !request.path.endsWith("/v1/models")`
+	expectedPred := "(" + keyA + " || " + keyB + `) && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	if pred != expectedPred {
 		t.Errorf("grouped predicate = %q, want %q", pred, expectedPred)
 	}

@@ -419,7 +419,7 @@ func TestBuildGroupedLimits_UnlimitedNextToGroups(t *testing.T) {
 		t.Fatalf("rate group %q missing, got %v", "tokens-500-per-1m", getKeys(limits))
 	}
 	wantGrouped := `(auth.identity.selected_subscription_key == "ns/a-rated@models/llm" || ` +
-		`auth.identity.selected_subscription_key == "ns/b-rated@models/llm") && !request.path.endsWith("/v1/models")`
+		`auth.identity.selected_subscription_key == "ns/b-rated@models/llm") && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	groupedWhen, _, _ := unstructured.NestedSlice(grouped, "when")
 	if got := predicateOf(t, groupedWhen); got != wantGrouped {
 		t.Errorf("rate group predicate = %q, want %q", got, wantGrouped)
@@ -430,7 +430,7 @@ func TestBuildGroupedLimits_UnlimitedNextToGroups(t *testing.T) {
 		t.Fatalf("unlimited limit %q missing, got %v", unlimitedLimitName, getKeys(limits))
 	}
 	wantFree := `(auth.identity.selected_subscription_key == "ns/y-free@models/llm" || ` +
-		`auth.identity.selected_subscription_key == "ns/z-free@models/llm") && !request.path.endsWith("/v1/models")`
+		`auth.identity.selected_subscription_key == "ns/z-free@models/llm") && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	freeWhen, _, _ := unstructured.NestedSlice(free, "when")
 	if got := predicateOf(t, freeWhen); got != wantFree {
 		t.Errorf("unlimited predicate = %q, want %q", got, wantFree)

@@ -303,7 +303,7 @@ func unlimitedTestPredicate(subs ...string) string {
 		matches = append(matches, fmt.Sprintf(`auth.identity.selected_subscription_key == "%s/%s@%s/%s"`,
 			unlimitedTestNamespace, s, unlimitedTestNamespace, unlimitedTestModel))
 	}
-	return fmt.Sprintf(`(%s) && !request.path.endsWith("/v1/models")`, strings.Join(matches, " || "))
+	return fmt.Sprintf(`(%s) && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`, strings.Join(matches, " || "))
 }
 
 func limitedTestSub(name string) *maasv1alpha1.MaaSSubscription {
