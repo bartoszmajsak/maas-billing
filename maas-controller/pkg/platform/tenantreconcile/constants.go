@@ -106,6 +106,10 @@ const (
 	ConditionDeploymentsAvailable       = "DeploymentsAvailable"
 	ConditionTypeDegraded               = "Degraded"
 	ReadyConditionType                  = "Ready"
+
+	// ConditionTypeIPPResponseModesApplied reports the ipp response modes of the tenant's
+	// payload-processing EnvoyFilter. It is informational: Ready, Degraded and the phase ignore it.
+	ConditionTypeIPPResponseModesApplied = "IPPResponseModesApplied"
 )
 
 // GVKs used for post-render and readiness (mirrors opendatahub-operator/pkg/cluster/gvk selections).

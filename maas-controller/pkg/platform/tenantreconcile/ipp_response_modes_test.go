@@ -384,13 +384,18 @@ func TestRunPlatformRendersIPPResponseModesFromPluginsConfigMap(t *testing.T) {
 				WithTypeConverters(managedfields.NewDeducedTypeConverter()).
 				WithObjects(seed...).Build()
 
-			_, err := RunPlatform(t.Context(), logr.Discard(), cl, scheme, tenant,
+			result, err := RunPlatform(t.Context(), logr.Discard(), cl, scheme, tenant,
 				PlatformContext{GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: gwNS, Name: gwName}},
 				overlayManifestPath(t), appNs, "controller-ns", "https://kubernetes.default.svc", mcfg)
 			require.NoError(t, err)
 
 			tenantID, err := TenantIdentifierFor(tenant)
 			require.NoError(t, err)
+			require.NotNil(t, result.IPPEnvoyFilter)
+			assert.Equal(t, types.NamespacedName{Namespace: gwNS, Name: PayloadProcessingEnvoyFilterName(tenantID)}, result.IPPEnvoyFilter.Name)
+			assert.False(t, result.IPPEnvoyFilter.Unmanaged)
+			assert.Equal(t, tt.wantHeader == "SKIP", result.IPPEnvoyFilter.ResponseOff)
+			assert.NotEmpty(t, result.IPPEnvoyFilter.Reason)
 			ef := &unstructured.Unstructured{}
 			ef.SetGroupVersionKind(GVKEnvoyFilter)
 			require.NoError(t, cl.Get(t.Context(), types.NamespacedName{Namespace: gwNS, Name: PayloadProcessingEnvoyFilterName(tenantID)}, ef))
@@ -466,4 +471,126 @@ func renderedPluginsConfigMap(processing string) *unstructured.Unstructured {
 		ippProcessingConfigKey:                  processing,
 	}, "data")
 	return cm
+}
+
+func TestRunPlatformLeavesUnmanagedIPPEnvoyFilter(t *testing.T) {
+	const (
+		tenantNs = "models-as-a-service"
+		appNs    = "redhat-ods-applications"
+		gwNS     = "openshift-ingress"
+		gwName   = "maas-default-gateway"
+	)
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(maasv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(gwapiv1.Install(scheme))
+	tenant := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: tenantNs},
+	}
+	mcfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	gateway := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: gwNS}}
+	key := types.NamespacedName{Namespace: gwNS, Name: PayloadProcessingEnvoyFilterName("")}
+	// A runbook workaround froze the EnvoyFilter before the upgrade.
+	frozen := newTestEnvoyFilter(key, map[string]string{AnnotationManaged: "false"})
+	require.NoError(t, unstructured.SetNestedField(frozen.Object, int64(99), "spec", "priority"))
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
+		WithObjects(mcfg, gateway, tenant, readyMaaSAPIDeploymentFor(t, appNs, tenant), frozen).Build()
+
+	result, err := RunPlatform(t.Context(), logr.Discard(), cl, scheme, tenant,
+		PlatformContext{GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: gwNS, Name: gwName}},
+		overlayManifestPath(t), appNs, "controller-ns", "https://kubernetes.default.svc", mcfg)
+	require.NoError(t, err)
+	require.NotNil(t, result.IPPEnvoyFilter)
+	assert.Equal(t, key, result.IPPEnvoyFilter.Name)
+	assert.True(t, result.IPPEnvoyFilter.Unmanaged)
+	assert.True(t, result.IPPEnvoyFilter.ResponseOff, "the product default profile has no response plugins")
+
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(GVKEnvoyFilter)
+	require.NoError(t, cl.Get(t.Context(), key, live))
+	priority, _, err := unstructured.NestedInt64(live.Object, "spec", "priority")
+	require.NoError(t, err)
+	assert.Equal(t, int64(99), priority, "ApplyRendered leaves an unmanaged EnvoyFilter as it is")
+	_, found, err := unstructured.NestedSlice(live.Object, "spec", "configPatches")
+	require.NoError(t, err)
+	assert.False(t, found)
+}
+
+func TestInspectIPPEnvoyFilter(t *testing.T) {
+	const (
+		gwNS   = "openshift-ingress"
+		tenant = "team-a"
+		reason = "rendered ConfigMap: no profile has response plugins"
+	)
+	cfgUID := types.UID("cfg-uid")
+	params := PlatformParams{GatewayNamespace: gwNS, TenantIdentifier: tenant}
+	key := types.NamespacedName{Namespace: gwNS, Name: PayloadProcessingEnvoyFilterName(tenant)}
+	envoyFilter := func(annotations map[string]string, owner types.UID) *unstructured.Unstructured {
+		ef := newTestEnvoyFilter(key, annotations)
+		if owner != "" {
+			ef.SetOwnerReferences([]metav1.OwnerReference{{
+				APIVersion: "maas.opendatahub.io/v1alpha1", Kind: "Config", Name: "owner", UID: owner, Controller: ptr.To(true),
+			}})
+		}
+		return ef
+	}
+	rendered := []unstructured.Unstructured{*envoyFilter(nil, "")}
+	reported := &IPPEnvoyFilterState{Name: key, ResponseOff: true, Reason: reason}
+	deployment := &unstructured.Unstructured{}
+	deployment.SetGroupVersionKind(GVKDeployment)
+	deployment.SetNamespace(key.Namespace)
+	deployment.SetName(key.Name)
+
+	tests := []struct {
+		name      string
+		resources []unstructured.Unstructured
+		live      *unstructured.Unstructured
+		getErr    error
+		want      *IPPEnvoyFilterState
+	}{
+		{name: "no rendered EnvoyFilter", resources: []unstructured.Unstructured{*deployment}, want: &IPPEnvoyFilterState{}},
+		{name: "first create", resources: rendered, want: reported},
+		{name: "managed", resources: rendered, live: envoyFilter(nil, cfgUID), want: reported},
+		{
+			name:      "unmanaged",
+			resources: rendered,
+			live:      envoyFilter(map[string]string{AnnotationManaged: "false"}, cfgUID),
+			want:      &IPPEnvoyFilterState{Name: key, Unmanaged: true, ResponseOff: true, Reason: reason},
+		},
+		{name: "controlled by another owner", resources: rendered, live: envoyFilter(nil, "other-uid"), want: &IPPEnvoyFilterState{}},
+		{name: "unreadable", resources: rendered, getErr: errors.New("boom"), want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.live != nil {
+				builder = builder.WithObjects(tt.live)
+			}
+			if tt.getErr != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return tt.getErr
+					},
+				})
+			}
+
+			got := inspectIPPEnvoyFilter(t.Context(), logr.Discard(), builder.Build(), tt.resources, params, true, reason, cfgUID)
+
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func newTestEnvoyFilter(key types.NamespacedName, annotations map[string]string) *unstructured.Unstructured {
+	ef := &unstructured.Unstructured{}
+	ef.SetGroupVersionKind(GVKEnvoyFilter)
+	ef.SetNamespace(key.Namespace)
+	ef.SetName(key.Name)
+	ef.SetAnnotations(annotations)
+	return ef
 }

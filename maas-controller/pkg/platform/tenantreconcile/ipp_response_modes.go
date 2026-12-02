@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -192,4 +194,59 @@ func disableIPPResponseProcessing(configPatches []any) error {
 		return errors.New("EnvoyFilter configPatches: no " + ippFilterName + " insert")
 	}
 	return nil
+}
+
+// IPPEnvoyFilterState is the tenant's payload-processing EnvoyFilter as a reconcile left it,
+// for the IPPResponseModesApplied condition.
+type IPPEnvoyFilterState struct {
+	// Name is the EnvoyFilter; empty when maas-controller doesn't apply one for the tenant.
+	Name types.NamespacedName
+	// Unmanaged reports opendatahub.io/managed=false on the live EnvoyFilter, which
+	// ApplyRendered leaves as it is, ipp response modes and filter order included.
+	Unmanaged bool
+	// ResponseOff and Reason are the ipp response decision the reconcile rendered.
+	ResponseOff bool
+	Reason      string
+}
+
+// inspectIPPEnvoyFilter reports on the tenant's payload-processing EnvoyFilter in resources
+// before they are applied. ApplyRendered also skips one controlled by another owner, which
+// reports an empty Name. A failed read is logged and returns nil, which leaves the condition
+// as it is rather than failing the reconcile.
+func inspectIPPEnvoyFilter(
+	ctx context.Context,
+	log logr.Logger,
+	reader client.Reader,
+	resources []unstructured.Unstructured,
+	params PlatformParams,
+	responseOff bool,
+	reason string,
+	cfgUID types.UID,
+) *IPPEnvoyFilterState {
+	key := types.NamespacedName{
+		Namespace: params.GatewayNamespace,
+		Name:      PayloadProcessingEnvoyFilterName(params.TenantIdentifier),
+	}
+	if !slices.ContainsFunc(resources, func(r unstructured.Unstructured) bool {
+		return r.GroupVersionKind() == GVKEnvoyFilter && r.GetNamespace() == key.Namespace && r.GetName() == key.Name
+	}) {
+		return &IPPEnvoyFilterState{}
+	}
+
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(GVKEnvoyFilter)
+	err := reader.Get(ctx, key, live)
+	switch {
+	case err != nil && !apierrors.IsNotFound(err):
+		log.Error(err, "Cannot read the payload-processing EnvoyFilter; keeping the IPPResponseModesApplied condition", "envoyFilter", key)
+		return nil
+	case err == nil && isControlledByOther(live, cfgUID):
+		return &IPPEnvoyFilterState{}
+	}
+	return &IPPEnvoyFilterState{
+		Name:        key,
+		Unmanaged:   err == nil && isUnmanaged(live),
+		ResponseOff: responseOff,
+		Reason:      reason,
+	}
 }

@@ -176,7 +176,8 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Run platform reconciliation
-	result, err = r.reconcilePlatform(ctx, log, &tenant, platformContext, mcfg)
+	storedIPP := storedIPPResponseModesCondition(&tenant)
+	result, err = r.reconcilePlatform(ctx, log, &tenant, platformContext, mcfg, storedIPP)
 	if result != nil {
 		return *result, err
 	}
@@ -188,7 +189,7 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	r.attemptLegacyCleanup(ctx, log)
 
 	// Set final status
-	return r.setFinalStatus(ctx, &tenant)
+	return r.setFinalStatus(ctx, &tenant, storedIPP)
 }
 
 func (r *TenantReconciler) handleDeletion(ctx context.Context, log logr.Logger, tenant *maasv1alpha1.MaasTenantConfig) (ctrl.Result, error) {
@@ -334,6 +335,7 @@ func (r *TenantReconciler) reconcilePlatform(
 	tenant *maasv1alpha1.MaasTenantConfig,
 	platformContext tenantreconcile.PlatformContext,
 	mcfg *maasv1alpha1.Config,
+	storedIPP *metav1.Condition,
 ) (*ctrl.Result, error) {
 	appNs := r.appNamespaceForTenant()
 	runRes, err := tenantreconcile.RunPlatform(ctx, log, r.Client, r.Scheme, tenant, platformContext, r.ManifestPath, appNs, r.ControllerNamespace, r.ClusterAudience, mcfg)
@@ -346,6 +348,10 @@ func (r *TenantReconciler) reconcilePlatform(
 		res := ctrl.Result{RequeueAfter: 45 * time.Second}
 		return &res, nil
 	}
+	// The apply has happened. The status write in the DeploymentPending branch or in
+	// setFinalStatus stores the condition and records its transition event; the early returns
+	// in between store neither, and the next reconcile sets both again.
+	setIPPResponseModesCondition(tenant, runRes.IPPEnvoyFilter)
 
 	if err := r.ensureGatewayManagementAuth(ctx, log, tenant); err != nil {
 		log.Error(err, "failed to ensure gateway management auth, will retry")
@@ -369,6 +375,7 @@ func (r *TenantReconciler) reconcilePlatform(
 		if err := r.Status().Update(ctx, tenant); err != nil {
 			return nil, err
 		}
+		r.recordIPPResponseModesTransition(tenant, storedIPP)
 		res := ctrl.Result{RequeueAfter: 20 * time.Second}
 		return &res, nil
 	}
@@ -404,7 +411,7 @@ func (r *TenantReconciler) attemptLegacyCleanup(ctx context.Context, log logr.Lo
 	}
 }
 
-func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alpha1.MaasTenantConfig) (ctrl.Result, error) {
+func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alpha1.MaasTenantConfig, storedIPP *metav1.Condition) (ctrl.Result, error) {
 	tenant.Status.Phase = "Active"
 	if apimeta.IsStatusConditionTrue(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded) {
 		tenant.Status.Phase = "Degraded"
@@ -421,6 +428,7 @@ func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alp
 	if err := r.Status().Update(ctx, tenant); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.recordIPPResponseModesTransition(tenant, storedIPP)
 
 	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 }

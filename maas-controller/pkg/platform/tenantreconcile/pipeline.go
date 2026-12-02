@@ -29,6 +29,10 @@ type RunResult struct {
 	// Warnings contains non-fatal issues discovered during reconciliation
 	// (e.g. invalid replica-count annotations) that should be surfaced as status conditions.
 	Warnings []string
+	// IPPEnvoyFilter is the tenant's payload-processing EnvoyFilter as the apply left it. Only
+	// results returned after ApplyRendered carry it; nil leaves the IPPResponseModesApplied
+	// condition as it is.
+	IPPEnvoyFilter *IPPEnvoyFilterState
 }
 
 // CheckDependencies verifies required CRDs (AuthConfig) are registered on the cluster.
@@ -106,8 +110,16 @@ func RunPlatform(
 		return nil, fmt.Errorf("cleanup payload-processing HPA: %w", err)
 	}
 
+	ippEnvoyFilter := inspectIPPEnvoyFilter(ctx, log, c, resources, params, off, reason, configUID(mcfg))
+
 	if err := ApplyRendered(ctx, c, scheme, tenant, appNs, mcfg, resources); err != nil {
 		return nil, fmt.Errorf("apply: %w", err)
+	}
+	// applied builds the result of a reconcile that got past ApplyRendered.
+	applied := func(res RunResult) *RunResult {
+		res.Warnings = params.Warnings
+		res.IPPEnvoyFilter = ippEnvoyFilter
+		return &res
 	}
 
 	if err := syncMaaSParametersConfigMap(ctx, c, appNs, params, log); err != nil {
@@ -123,16 +135,16 @@ func RunPlatform(
 		return nil, fmt.Errorf("deployment status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: detail, Warnings: params.Warnings}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: detail}), nil
 	}
 	ready, detail, err = PayloadProcessingEnvoyFilterReady(ctx, c, params.GatewayNamespace, params.GatewayName, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: detail, Warnings: params.Warnings}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: detail}), nil
 	}
-	return &RunResult{Warnings: params.Warnings}, nil
+	return applied(RunResult{}), nil
 }
 
 // Run executes the Tenant platform pipeline (dependencies → prerequisites → render → apply → status).
