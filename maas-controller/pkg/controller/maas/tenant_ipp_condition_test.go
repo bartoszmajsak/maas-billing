@@ -3,21 +3,30 @@ package maas
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -259,4 +268,152 @@ func TestSetFinalStatusRecordsIPPTransitionAfterTheWrite(t *testing.T) {
 			assert.Len(t, recordedIPPEvents(recorder), tt.wantEvents)
 		})
 	}
+}
+
+// ippWiringFixture runs Reconcile against a fake cluster with the real platform overlay, so a
+// call that setIPPResponseModesCondition or recordIPPResponseModesTransition is dropped from
+// shows up as a missing condition or event.
+type ippWiringFixture struct {
+	reconciler *TenantReconciler
+	client     client.Client
+	recorder   *events.FakeRecorder
+}
+
+func newIPPWiringFixture(t *testing.T) *ippWiringFixture {
+	t.Helper()
+	scheme := tenantTestScheme(t)
+	utilruntime.Must(gwapiv1.Install(scheme))
+	mapper := apimeta.NewDefaultRESTMapper(nil)
+	for gvk := range scheme.AllKnownTypes() {
+		mapper.Add(gvk, apimeta.RESTScopeNamespace)
+	}
+	mapper.Add(tenantreconcile.GVKAuthConfig, apimeta.RESTScopeNamespace)
+	mapper.Add(tenantreconcile.GVKEnvoyFilter, apimeta.RESTScopeNamespace)
+
+	tenant := ippTestTenant()
+	tenant.Annotations = map[string]string{tenantreconcile.AnnotationPayloadProcessingType: tenantreconcile.PayloadProcessingTypeIPP}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).
+		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
+		WithStatusSubresource(&maasv1alpha1.MaasTenantConfig{}).
+		WithObjects(
+			tenant,
+			&maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")}},
+			&gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: testTenantGatewayName, Namespace: testTenantGatewayNamespace}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tenantreconcile.MaaSDBSecretName, Namespace: "redhat-ods-applications"},
+				Data: map[string][]byte{tenantreconcile.MaaSDBSecretKey: []byte("postgres://maas")}},
+		).Build()
+
+	_, file, _, ok := goruntime.Caller(0)
+	require.True(t, ok)
+	recorder := events.NewFakeRecorder(20)
+	return &ippWiringFixture{
+		client:   cl,
+		recorder: recorder,
+		reconciler: &TenantReconciler{
+			Client: cl, APIReader: cl, Scheme: scheme, Recorder: recorder,
+			ManifestPath:        filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "..", "..", "maas-api", "deploy", "overlays", "odh")),
+			AppNamespace:        "redhat-ods-applications",
+			ControllerNamespace: "redhat-ods-applications",
+			TenantNamespace:     tenant.Namespace,
+			GatewayName:         testTenantGatewayName,
+			GatewayNamespace:    testTenantGatewayNamespace,
+			ClusterAudience:     "https://kubernetes.default.svc",
+		},
+	}
+}
+
+func (f *ippWiringFixture) reconcile(t *testing.T) {
+	t.Helper()
+	_, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ippTestTenant())})
+	require.NoError(t, err)
+}
+
+func (f *ippWiringFixture) tenant(t *testing.T) *maasv1alpha1.MaasTenantConfig {
+	t.Helper()
+	tenant := &maasv1alpha1.MaasTenantConfig{}
+	require.NoError(t, f.client.Get(t.Context(), client.ObjectKeyFromObject(ippTestTenant()), tenant))
+	return tenant
+}
+
+func (f *ippWiringFixture) condition(t *testing.T) *metav1.Condition {
+	t.Helper()
+	return apimeta.FindStatusCondition(f.tenant(t).Status.Conditions, tenantreconcile.ConditionTypeIPPResponseModesApplied)
+}
+
+func (f *ippWiringFixture) setMaaSAPIReady(t *testing.T) {
+	t.Helper()
+	dep := &appsv1.Deployment{}
+	require.NoError(t, f.client.Get(t.Context(), types.NamespacedName{Namespace: "redhat-ods-applications", Name: tenantreconcile.MaaSAPIDeploymentName("")}, dep))
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.Generation, Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
+	}
+	require.NoError(t, f.client.Status().Update(t.Context(), dep))
+}
+
+func (f *ippWiringFixture) setResponsePlugin(t *testing.T, plugin string) {
+	t.Helper()
+	cm := &corev1.ConfigMap{}
+	key := types.NamespacedName{Namespace: testTenantGatewayNamespace, Name: tenantreconcile.PayloadProcessingPluginsConfigMapForTenant("")}
+	require.NoError(t, f.client.Get(t.Context(), key, cm))
+	const configKey = "custom-ipp-config.yaml"
+	cm.Data[configKey] = strings.ReplaceAll(cm.Data[configKey], "response: []", "response:\n    - pluginRef: "+plugin)
+	require.NoError(t, f.client.Update(t.Context(), cm))
+}
+
+func (f *ippWiringFixture) setEnvoyFilterManaged(t *testing.T, managed string) {
+	t.Helper()
+	ef := &unstructured.Unstructured{}
+	ef.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+	key := types.NamespacedName{Namespace: testTenantGatewayNamespace, Name: tenantreconcile.PayloadProcessingEnvoyFilterName("")}
+	require.NoError(t, f.client.Get(t.Context(), key, ef))
+	annotations := ef.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	if managed == "" {
+		delete(annotations, tenantreconcile.AnnotationManaged)
+	} else {
+		annotations[tenantreconcile.AnnotationManaged] = managed
+	}
+	ef.SetAnnotations(annotations)
+	require.NoError(t, f.client.Update(t.Context(), ef))
+}
+
+func TestReconcileReportsIPPResponseModes(t *testing.T) {
+	f := newIPPWiringFixture(t)
+
+	// maas-api is not ready: the DeploymentPending branch stores and records.
+	f.reconcile(t)
+	cond := f.condition(t)
+	require.NotNil(t, cond)
+	assert.Equal(t, reasonIPPResponseProcessingOff, cond.Reason)
+	assert.Len(t, recordedIPPEvents(f.recorder), 1)
+
+	f.reconcile(t)
+	assert.Empty(t, recordedIPPEvents(f.recorder), "a stored condition that stays the same records nothing")
+
+	// maas-api is ready: setFinalStatus stores and records.
+	f.setMaaSAPIReady(t)
+	f.reconcile(t)
+	assert.True(t, apimeta.IsStatusConditionTrue(f.tenant(t).Status.Conditions, tenantreconcile.ReadyConditionType), "setFinalStatus ran")
+	assert.Empty(t, recordedIPPEvents(f.recorder))
+
+	f.setResponsePlugin(t, "model-provider-resolver")
+	f.reconcile(t)
+	require.NotNil(t, f.condition(t))
+	assert.Equal(t, reasonIPPResponseProcessingOn, f.condition(t).Reason)
+	assert.Len(t, recordedIPPEvents(f.recorder), 1)
+
+	f.setEnvoyFilterManaged(t, "false")
+	f.reconcile(t)
+	assert.Equal(t, metav1.ConditionFalse, f.condition(t).Status)
+	assert.Equal(t, reasonIPPEnvoyFilterUnmanaged, f.condition(t).Reason)
+	frozen := recordedIPPEvents(f.recorder)
+	require.Len(t, frozen, 1)
+	assert.True(t, strings.HasPrefix(frozen[0], "Warning "), frozen[0])
+
+	f.setEnvoyFilterManaged(t, "")
+	f.reconcile(t)
+	assert.Equal(t, reasonIPPResponseProcessingOn, f.condition(t).Reason)
+	assert.Len(t, recordedIPPEvents(f.recorder), 1)
 }
