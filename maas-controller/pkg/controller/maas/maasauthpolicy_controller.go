@@ -992,6 +992,8 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 				},
 			},
 		},
+		// A token identity is an object and an API key identity is a string, so a key whose
+		// validation call failed matches neither allow.
 		"auth-valid": map[string]any{
 			"metrics":  false,
 			"priority": int64(0),
@@ -1003,6 +1005,7 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 }
 allow {
   not input.auth.metadata.apiKeyValidation
+  is_object(input.auth.identity)
 }
 unexpired {
   not input.auth.metadata.apiKeyValidation.expiresAt
