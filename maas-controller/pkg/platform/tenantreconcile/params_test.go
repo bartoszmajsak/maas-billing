@@ -1,6 +1,7 @@
 package tenantreconcile
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -550,7 +552,7 @@ func TestPostRender_ProcessingAndPreProcessingCustomization(t *testing.T) {
 		Namespace: "gateway-ns",
 		Name:      "custom-gateway",
 	}}
-	params, err := BuildPlatformParams(tenant, platformContext, "tenant-ns", "controller-ns", "https://kubernetes.default.svc", "opendatahub", logr.Discard())
+	params, err := BuildPlatformParams(tenant, platformContext, "tenant-ns", "controller-ns", "https://kubernetes.default.svc", logr.Discard())
 	require.NoError(t, err)
 	require.Empty(t, params.Warnings)
 
