@@ -3,12 +3,14 @@ package maas
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/google/cel-go/cel"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,6 +26,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -854,6 +857,119 @@ func TestEnsureUsageLogsEnvoyFilter(t *testing.T) {
 			Name: envoyFilterName, Namespace: gwNS,
 		}, ef)
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "EnvoyFilter should be deleted when usageLogging is disabled")
+	})
+}
+
+func TestUsageLogsEnvoyFilterManifest(t *testing.T) {
+	load := func(t *testing.T, path string) *unstructured.Unstructured {
+		t.Helper()
+		g := NewWithT(t)
+		raw, err := os.ReadFile(path)
+		g.Expect(err).NotTo(HaveOccurred())
+		ef := &unstructured.Unstructured{}
+		g.Expect(yaml.Unmarshal(raw, ef)).To(Succeed())
+		return ef
+	}
+	usageLogsDir := lifecycleUsageLogsPath(t)
+	usageLogs := load(t, filepath.Join(usageLogsDir, "envoy-otel-access-log.yaml"))
+	patches, _, _ := unstructured.NestedSlice(usageLogs.Object, "spec", "configPatches")
+
+	patchValue := func(match func(patch map[string]any) bool) map[string]any {
+		for _, p := range patches {
+			if patch, ok := p.(map[string]any); ok && match(patch) {
+				value, _, _ := unstructured.NestedMap(patch, "patch", "value")
+				return value
+			}
+		}
+		return nil
+	}
+
+	t.Run("does not read the request body", func(t *testing.T) {
+		g := NewWithT(t)
+
+		composite := patchValue(func(patch map[string]any) bool {
+			name, _, _ := unstructured.NestedString(patch, "patch", "value", "name")
+			return name == "composite"
+		})
+		matchers, _, _ := unstructured.NestedSlice(composite, "typed_config", "xds_matcher", "matcher_list", "matchers")
+		g.Expect(matchers).To(HaveLen(1))
+		matcher, _ := matchers[0].(map[string]any)
+		jsonToMetadata, _, _ := unstructured.NestedMap(matcher, "on_match", "action", "typed_config", "typed_config", "typed_config")
+
+		g.Expect(jsonToMetadata).To(HaveKey("response_rules"))
+		g.Expect(jsonToMetadata).NotTo(HaveKey("request_rules"),
+			"request_rules make Envoy buffer the whole request body before ext_proc.ipp-pre")
+	})
+
+	t.Run("logs the response model, else the model header", func(t *testing.T) {
+		g := NewWithT(t)
+
+		hcm := patchValue(func(patch map[string]any) bool { return patch["applyTo"] == "NETWORK_FILTER" })
+		accessLogs, _, _ := unstructured.NestedSlice(hcm, "typed_config", "access_log")
+		g.Expect(accessLogs).To(HaveLen(1))
+		accessLog, _ := accessLogs[0].(map[string]any)
+		attributes, _, _ := unstructured.NestedSlice(accessLog, "typed_config", "attributes", "values")
+
+		var format string
+		for _, a := range attributes {
+			if attribute, _ := a.(map[string]any); attribute["key"] == "model" {
+				format, _, _ = unstructured.NestedString(attribute, "value", "string_value")
+			}
+		}
+		expression, isCEL := strings.CutPrefix(format, "%CEL(")
+		g.Expect(isCEL).To(BeTrue(), format)
+		expression, isCEL = strings.CutSuffix(expression, ")%")
+		g.Expect(isCEL).To(BeTrue(), format)
+
+		env, err := cel.NewEnv(cel.Variable("metadata", cel.DynType), cel.Variable("request", cel.DynType))
+		g.Expect(err).NotTo(HaveOccurred())
+		ast, issues := env.Compile(expression)
+		g.Expect(issues.Err()).NotTo(HaveOccurred())
+		program, err := env.Program(ast)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		const namespace = "envoy.filters.http.json_to_metadata"
+		responseModel := map[string]any{namespace: map[string]any{"model": "response-model", "tokens_total": "10"}}
+		tokensOnly := map[string]any{namespace: map[string]any{"tokens_total": "0"}}
+		header := map[string]any{"x-gateway-model-name": "request-model"}
+		tests := []struct {
+			name     string
+			metadata map[string]any
+			headers  map[string]any
+			want     string // empty: evaluation fails, which Envoy logs as "-"
+		}{
+			{"response model wins over the header", responseModel, header, "response-model"},
+			{"429 and SSE set tokens only", tokensOnly, header, "request-model"},
+			{"no response metadata", map[string]any{}, header, "request-model"},
+			{"ext_proc.ipp-pre set no header", tokensOnly, map[string]any{}, ""},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				g := NewWithT(t)
+
+				got, _, err := program.Eval(map[string]any{
+					"metadata": map[string]any{"filter_metadata": tt.metadata},
+					"request":  map[string]any{"headers": tt.headers},
+				})
+				if tt.want == "" {
+					g.Expect(err).To(HaveOccurred())
+					return
+				}
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(got.Value()).To(Equal(tt.want))
+			})
+		}
+	})
+
+	t.Run("is applied after payload-processing", func(t *testing.T) {
+		g := NewWithT(t)
+
+		payloadProcessing := load(t, filepath.Join(usageLogsDir, "../../../base/payload-processing/manager/envoy-filter.yaml"))
+		usageLogsPriority, _, _ := unstructured.NestedInt64(usageLogs.Object, "spec", "priority")
+		payloadProcessingPriority, _, _ := unstructured.NestedInt64(payloadProcessing.Object, "spec", "priority")
+
+		g.Expect(payloadProcessingPriority).To(BeNumerically(">", 0), "the default priority is 0, which the Kuadrant EnvoyFilters use")
+		g.Expect(usageLogsPriority).To(BeNumerically(">", payloadProcessingPriority))
 	})
 }
 

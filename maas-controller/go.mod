@@ -4,6 +4,7 @@ go 1.25.8
 
 require (
 	github.com/go-logr/logr v1.4.3
+	github.com/google/cel-go v0.26.0
 	github.com/kserve/kserve v0.19.0-rc0.0.20260715171408-85065ab905e4
 	github.com/kuadrant/authorino v0.22.0
 	github.com/onsi/gomega v1.41.0
@@ -54,7 +55,6 @@ require (
 	github.com/go-openapi/swag/typeutils v0.26.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.26.0 // indirect
 	github.com/google/btree v1.1.3 // indirect
-	github.com/google/cel-go v0.26.0 // indirect
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

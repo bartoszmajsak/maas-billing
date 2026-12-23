@@ -8,10 +8,13 @@
 #            payload-processing ext_proc strips the headers. Other identity
 #            fields remain on auth identity FILTER_STATE
 #            (wasm.kuadrant.auth.identity.*).
-# Model:     Composite filter wraps json_to_metadata, executing only on
+# Model:     json_to_metadata reads "model" from the response body on 200
+#            (authoritative). Otherwise the access log uses X-Gateway-Model-Name,
+#            which ext_proc.ipp-pre sets from the request body (covers 429).
+#            Known gap: while ext_proc.ipp-pre is failing open the header is unset
+#            or client-sent, so a response without a model logs "-" or that value.
+#            The Composite filter wraps json_to_metadata, executing only on
 #            inference paths (suffix match: /v1/chat/completions, /v1/completions).
-#            Extracts "model" from request body (covers 429),
-#            then overwrites from response body on 200 (authoritative).
 # Tokens:    json_to_metadata extracts usage.{total,prompt,completion}_tokens
 #            from response body (application/json only).
 # Scope:     Composite filter path match + CEL access log filter both restrict
@@ -27,8 +30,8 @@
 #            The SSE stream passes through untouched to the client.
 #
 # Safety:    on_error / on_missing rules guarantee fallback "0" for tokens.
-#            Model uses on_present only — if the body has no model field or
-#            parsing fails, metadata is simply not set (access log outputs "-").
+#            Model uses on_present only — if the response has no model field or
+#            parsing fails, the access log falls back to X-Gateway-Model-Name.
 #            The OTel ALS gRPC channel is async; if the collector is
 #            unreachable, Envoy silently discards the log entry without
 #            affecting the request.
@@ -170,7 +173,8 @@ spec:
   #   - /<ns>/<model>/v1/completions       (legacy)
   #   - /v1/chat/completions               (body-based routing, future)
   #
-  # request_rules  — extracts "model" from the JSON request body.
+  # No request_rules: they make json_to_metadata buffer the whole request body,
+  # which then reaches ext_proc.ipp-pre as a single gRPC message.
   # response_rules — extracts token counts and authoritative model from the
   #                   JSON response body (application/json only).
   #
@@ -179,12 +183,12 @@ spec:
   #   allow_content_types (application/json), so response_rules immediately
   #   fire on_error — no body buffering, no interference with the SSE stream.
   #   Token values default to "0". The response model rule has on_present
-  #   only, so the request-extracted model stays in metadata untouched.
+  #   only, so the access log falls back to X-Gateway-Model-Name.
   #
   # 429 (rate-limited) responses:
   #   The error JSON body lacks usage/model fields, so response_rules fire
   #   on_missing. Tokens default to "0". Response model rule has on_present
-  #   only, so the request-extracted model stays in metadata untouched.
+  #   only, so the access log falls back to X-Gateway-Model-Name.
   - applyTo: HTTP_FILTER
     match:
       context: GATEWAY
@@ -233,12 +237,6 @@ spec:
                         name: envoy.filters.http.json_to_metadata
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
-                          request_rules:
-                            rules:
-                            - selectors:
-                              - key: model
-                              on_present:
-                                key: model
                           response_rules:
                             rules:
                             # ── Token counts ──
@@ -289,10 +287,10 @@ spec:
                                 value: "0"
                                 preserve_existing_metadata_value: true
                             # ── Authoritative model from response ──
-                            # On 200 JSON: overwrites the request-extracted model with the
-                            # response value (authoritative, not user-spoofable).
+                            # On 200 JSON: the response value is authoritative, not
+                            # user-spoofable.
                             # On SSE/429: no on_missing/on_error configured, so the
-                            # request-extracted model stays in metadata untouched.
+                            # access log falls back to X-Gateway-Model-Name.
                             - selectors:
                               - key: model
                               on_present:
@@ -473,10 +471,10 @@ spec:
                 - key: tokens_completion
                   value:
                     string_value: "%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:tokens_completion)%"
-                # ── Model (json_to_metadata → dynamic metadata) ──
+                # ── Model (response metadata, else the request header) ──
                 - key: model
                   value:
-                    string_value: "%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:model)%"
+                    string_value: '%CEL("envoy.filters.http.json_to_metadata" in metadata.filter_metadata && "model" in metadata.filter_metadata["envoy.filters.http.json_to_metadata"] ? metadata.filter_metadata["envoy.filters.http.json_to_metadata"]["model"] : request.headers["x-gateway-model-name"])%'
               resource_attributes:
                 values:
                 - key: service.name
