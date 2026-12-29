@@ -312,7 +312,7 @@ curl -sS \
 | | Body-based (recommended) | Path-based (legacy) |
 |---|---|---|
 | **URL** | Single: `${MAAS_API_URL}/v1/chat/completions` or `/v1/embeddings` | Per-model: `${MODEL_URL}/v1/chat/completions` or `/v1/embeddings` |
-| **Model selection** | `model` field in request body | URL path determines the model |
+| **Model selection** | `model` field in request body | URL path determines the model. The body of an external model request must name the same model, with its `id` from `/maas-api/v1/models` |
 | **OpenAI SDK compatible** | Yes, single `base_url` for all models | Requires setting `base_url` per model |
 | **Requires IPP** | Yes | No |
 

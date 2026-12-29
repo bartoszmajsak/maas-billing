@@ -274,6 +274,54 @@ func TestHandler_SelectSubscription_GuardrailUnavailable(t *testing.T) {
 	require.Equal(t, []string{constant.RejectionGuardrailUnavailable}, metrics.rejections)
 }
 
+// The gateway denies a path-routed request only when the select reply carries
+// bodyRoutedModel, so a reply that loses the field turns the check off without
+// an error. The guardrail resolver is set as in production.
+func TestHandler_SelectSubscription_BodyRoutedModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name, kind, alias string
+		want              any // nil means the field is absent
+	}{
+		{name: "external model", kind: "ExternalModel", alias: "gpt-renamed", want: "gpt-renamed"},
+		{name: "KServe model", kind: "LLMInferenceService", alias: "publishers/models/models/qwen3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			model := newUnstructuredObject("models", "qwen3", map[string]any{
+				"spec":   map[string]any{"modelRef": map[string]any{"kind": tt.kind, "name": "qwen3"}},
+				"status": map[string]any{"resolvedModelAlias": tt.alias},
+			})
+			selector := NewSelector(
+				logger.New(false),
+				staticSubscriptionLister{items: []*unstructured.Unstructured{selectionSubscription()}},
+				staticModelLister{items: []*unstructured.Unstructured{model}},
+				staticAccessChecker{allowed: map[authpolicy.ModelKey]bool{{Namespace: "models", Name: "qwen3"}: true}},
+				WithGuardrailPlanResolver(staticGuardrailResolver{}),
+			)
+			router := gin.New()
+			router.POST("/subscriptions/select", NewHandler(logger.New(false), selector, nil).SelectSubscription)
+			body, err := json.Marshal(SelectRequest{Groups: []string{"users"}, Username: "alice", RequestedModel: "models/qwen3"})
+			require.NoError(t, err)
+
+			// when
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/subscriptions/select", bytes.NewReader(body)))
+
+			// then
+			require.Equal(t, http.StatusOK, response.Code)
+			var reply map[string]any
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &reply))
+			require.Equal(t, true, reply["accessAllowed"])
+			require.Contains(t, reply, "selectedGuardrailChecks")
+			got, found := reply["bodyRoutedModel"]
+			require.Equal(t, tt.want != nil, found, "bodyRoutedModel presence in %s", response.Body)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 type rejectionRecorder struct {
 	rejections []string
 }

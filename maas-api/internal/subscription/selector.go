@@ -743,13 +743,18 @@ func (s *Selector) SelectWithContext(ctx context.Context, groups []string, usern
 
 func (s *Selector) completeSelection(ctx context.Context, sub *subscription, requestedModel string, authorizedSet map[authpolicy.ModelKey]bool) (*SelectResponse, error) {
 	response, err := s.buildAuthorizedResponse(sub, requestedModel, authorizedSet)
-	if err != nil || requestedModel == "" || !response.AccessAllowed || s.guardrailResolver == nil {
+	if err != nil || requestedModel == "" || !response.AccessAllowed {
 		return response, err
 	}
-	// Guardrail resolution selects within the authorized subset, matching
-	// the reference the authorization decision approved.
+	// The body-routed model and guardrail resolution select within the
+	// authorized subset, matching the reference the authorization decision
+	// approved.
 	selectionSub := authorizedSelectionSubscription(sub, authorizedSet)
 	modelRef := findModelRef(selectionSub, requestedModel)
+	response.BodyRoutedModel = bodyRoutedModel(modelRef)
+	if s.guardrailResolver == nil {
+		return response, nil
+	}
 	if modelRef == nil {
 		return nil, &GuardrailResolutionError{cause: fmt.Errorf("selected model %q is not in subscription", requestedModel)}
 	}
@@ -763,6 +768,18 @@ func (s *Selector) completeSelection(ctx context.Context, sub *subscription, req
 	}
 	response.SelectedGuardrailChecks = &checks
 	return response, nil
+}
+
+// bodyRoutedModel returns SelectResponse.BodyRoutedModel for ref.
+func bodyRoutedModel(ref *ModelRefInfo) *string {
+	if ref != nil && ref.Source == "internal" {
+		return nil
+	}
+	name := ""
+	if ref != nil && ref.Source == "external" {
+		name = ref.ModelName
+	}
+	return &name
 }
 
 // GuardrailResolutionError indicates that an authorized model's effective
