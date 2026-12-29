@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -22,6 +23,14 @@ import (
 // Rejects control characters, quotes, backslashes, and other unsafe characters
 // that could break JSON encoding in AuthPolicy CEL expressions (CWE-116/CWE-74 mitigation).
 var validGroupNamePattern = regexp.MustCompile(`^[a-zA-Z0-9:._ -]+$`)
+
+// maxDisplayNameLength caps the display-only name snapshot stored on key
+// records; it is rendered in listings and API responses.
+const maxDisplayNameLength = 256
+
+// maxIssuerLength caps the issuer provenance snapshot stored on key records.
+// Issuer values are identity provider URLs, which can be long.
+const maxIssuerLength = 512
 
 var (
 	ErrTenantRequired = errors.New("tenant is required")
@@ -105,11 +114,36 @@ type CreateAPIKeyResponse struct {
 // - Stores ONLY the SHA-256 hash (plaintext never stored)
 // - Returns plaintext ONCE at creation ("show-once" pattern)
 // - Stores user groups for subscription-based authorization.
-// Admins can create keys for other users by specifying a different username.
+// displayName is an optional display-only snapshot of the user's
+// human-friendly name; authorization uses the sub-based username.
+// issuer is an optional provenance snapshot of the identity provider that
+// issued the minting token; it is recorded for later inspection and never
+// used for authorization. Admins can create keys for other users by
+// specifying a different username.
 func (s *Service) CreateAPIKey(
-	ctx context.Context, username string, userGroups []string, name, description string,
+	ctx context.Context, username string, displayName string, issuer string, userGroups []string, name, description string,
 	expiresIn *time.Duration, ephemeral bool, requestedSubscription string, tenant string,
 ) (*CreateAPIKeyResponse, error) {
+	// Display names are rendered in listings and API responses, so apply the
+	// same content rules as key names: trimmed, length-capped, control-character free.
+	displayName = strings.TrimSpace(displayName)
+	if utf8.RuneCountInString(displayName) > maxDisplayNameLength {
+		return nil, fmt.Errorf("display name cannot exceed %d characters", maxDisplayNameLength)
+	}
+	if invalidKeyNameCharsPattern.MatchString(displayName) {
+		return nil, errors.New("display name contains invalid control characters")
+	}
+
+	// Issuers are provider URLs recorded for provenance. Same content rules:
+	// trimmed, length-capped, control-character free.
+	issuer = strings.TrimSpace(issuer)
+	if utf8.RuneCountInString(issuer) > maxIssuerLength {
+		return nil, fmt.Errorf("issuer cannot exceed %d characters", maxIssuerLength)
+	}
+	if invalidKeyNameCharsPattern.MatchString(issuer) {
+		return nil, errors.New("issuer contains invalid control characters")
+	}
+
 	// Validate group names against allowlist pattern (CWE-116/CWE-74 mitigation).
 	// AuthPolicy uses CEL to build JSON arrays from groups, and CEL lacks JSON escaping
 	// functions, so we reject any characters outside the safe allowlist on write.
@@ -186,7 +220,7 @@ func (s *Service) CreateAPIKey(
 	// Note: prefix is NOT stored (security - reduces brute-force attack surface)
 	// userGroups stored as PostgreSQL TEXT[] array (no JSON marshaling needed)
 	// Hash is SHA-256(key_id + secret) where key_id is embedded in the API key as per-key salt
-	if err := s.store.AddKey(ctx, username, keyID, hash, name, description, userGroups, subscriptionName, tenant, &expiresAt, ephemeral); err != nil {
+	if err := s.store.AddKey(ctx, username, keyID, hash, name, description, userGroups, subscriptionName, tenant, &expiresAt, ephemeral, displayName, issuer); err != nil {
 		return nil, fmt.Errorf("failed to store API key: %w", err)
 	}
 
@@ -317,6 +351,8 @@ func (s *Service) ValidateAPIKey(ctx context.Context, key string) (*ValidationRe
 		Valid:        true,
 		UserID:       metadata.ID, // Database-assigned UUID (immutable, collision-resistant)
 		Username:     metadata.Username,
+		DisplayName:  metadata.DisplayName, // Display-only snapshot; authorization uses Username
+		Issuer:       metadata.Issuer,      // Provenance snapshot; authorization uses Username
 		KeyID:        metadata.ID,
 		KeyName:      metadata.Name,
 		Groups:       groups, // Original user groups for subscription-based authorization

@@ -13,8 +13,10 @@ const (
 	DefaultMetricsPort = 9090
 
 	// Header configuration constants.
-	HeaderUsername = "X-MaaS-Username"
-	HeaderGroup    = "X-MaaS-Group"
+	HeaderUsername    = "X-MaaS-Username"
+	HeaderGroup       = "X-MaaS-Group"
+	HeaderDisplayName = "X-MaaS-Display-Name"
+	HeaderIssuer      = "X-MaaS-Issuer"
 
 	// API Key configuration defaults.
 	// DefaultAPIKeyMaxExpirationDays is the default maximum allowed expiration for API keys.

@@ -3643,3 +3643,107 @@ func TestEnsureInfraNamespaceGatewayLabelsRejectsUnownedConflict(t *testing.T) {
 	g.Expect(cl.Get(context.Background(), client.ObjectKey{Name: "redhat-ai-gateway-infra"}, &ns)).To(Succeed())
 	g.Expect(ns.Labels).To(HaveKeyWithValue("env", "prod"))
 }
+
+func TestAITenantReconcile_OIDCIdentityModeDefaulting(t *testing.T) {
+	newAITenant := func(annotations map[string]string, conditions []metav1.Condition) *maasv1alpha1.AITenant {
+		return &maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "team-mode",
+				Namespace:   tenantreconcile.DefaultAITenantNamespace,
+				Annotations: annotations,
+				Finalizers:  []string{aitenantFinalizer},
+			},
+			Status: maasv1alpha1.AITenantStatus{Conditions: conditions},
+		}
+	}
+	existingTenantConfig := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: "ai-tenant-team-mode",
+		},
+	}
+
+	t.Run("pre-existing tenant is annotated to keep login-handle resolution", func(t *testing.T) {
+		g := NewWithT(t)
+		s := aitenantTestScheme(t)
+		aitenant := newAITenant(nil, nil)
+		cl := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&maasv1alpha1.AITenant{}).
+			WithObjects(aitenant, existingTenantConfig).
+			Build()
+		r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, TenantNamespace: "models-as-a-service"}
+
+		g.Expect(r.ensureOIDCIdentityModeDefault(context.Background(), aitenant)).To(Succeed())
+
+		var live maasv1alpha1.AITenant
+		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(aitenant), &live)).To(Succeed())
+		g.Expect(live.Annotations).To(HaveKeyWithValue(tenantreconcile.AnnotationUseOIDCSub, "false"))
+		cond := apimeta.FindStatusCondition(live.Status.Conditions, aitenantOIDCModeDefaultedCondition)
+		g.Expect(cond).NotTo(BeNil())
+		g.Expect(cond.Reason).To(Equal("PreExistingTenant"))
+	})
+
+	t.Run("new tenant defaults to subject-claim resolution without annotation", func(t *testing.T) {
+		g := NewWithT(t)
+		s := aitenantTestScheme(t)
+		aitenant := newAITenant(nil, nil)
+		cl := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&maasv1alpha1.AITenant{}).
+			WithObjects(aitenant).
+			Build()
+		r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, TenantNamespace: "models-as-a-service"}
+
+		g.Expect(r.ensureOIDCIdentityModeDefault(context.Background(), aitenant)).To(Succeed())
+
+		var live maasv1alpha1.AITenant
+		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(aitenant), &live)).To(Succeed())
+		g.Expect(live.Annotations).NotTo(HaveKey(tenantreconcile.AnnotationUseOIDCSub))
+		cond := apimeta.FindStatusCondition(live.Status.Conditions, aitenantOIDCModeDefaultedCondition)
+		g.Expect(cond).NotTo(BeNil())
+		g.Expect(cond.Reason).To(Equal("NewTenant"))
+	})
+
+	t.Run("explicit annotation on pre-existing tenant is preserved", func(t *testing.T) {
+		g := NewWithT(t)
+		s := aitenantTestScheme(t)
+		aitenant := newAITenant(map[string]string{tenantreconcile.AnnotationUseOIDCSub: "true"}, nil)
+		cl := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&maasv1alpha1.AITenant{}).
+			WithObjects(aitenant, existingTenantConfig).
+			Build()
+		r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, TenantNamespace: "models-as-a-service"}
+
+		g.Expect(r.ensureOIDCIdentityModeDefault(context.Background(), aitenant)).To(Succeed())
+
+		var live maasv1alpha1.AITenant
+		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(aitenant), &live)).To(Succeed())
+		g.Expect(live.Annotations).To(HaveKeyWithValue(tenantreconcile.AnnotationUseOIDCSub, "true"))
+	})
+
+	t.Run("removal of the annotation after defaulting is not overridden", func(t *testing.T) {
+		g := NewWithT(t)
+		s := aitenantTestScheme(t)
+		// Tenant already carries the recorded condition; an administrator
+		// removed the annotation to adopt subject-claim resolution.
+		aitenant := newAITenant(nil, []metav1.Condition{{
+			Type:   aitenantOIDCModeDefaultedCondition,
+			Status: metav1.ConditionTrue,
+			Reason: "PreExistingTenant",
+		}})
+		cl := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&maasv1alpha1.AITenant{}).
+			WithObjects(aitenant, existingTenantConfig).
+			Build()
+		r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, TenantNamespace: "models-as-a-service"}
+
+		g.Expect(r.ensureOIDCIdentityModeDefault(context.Background(), aitenant)).To(Succeed())
+
+		var live maasv1alpha1.AITenant
+		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(aitenant), &live)).To(Succeed())
+		g.Expect(live.Annotations).NotTo(HaveKey(tenantreconcile.AnnotationUseOIDCSub))
+	})
+}

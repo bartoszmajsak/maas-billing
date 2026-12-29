@@ -47,9 +47,16 @@ func NewPostgresStore(db *sql.DB, log *logger.Logger, tenantName string) *Postgr
 // SHA-256(embedded_key_id + "\x00" + secret), where embedded_key_id is encoded in the
 // API key string (sk-oai-{embedded_key_id}_{secret}).
 //
+// displayName and issuer are optional mint-time snapshots recorded for
+// display and provenance; neither is ever used for authorization. Both are
+// empty when the identity provider supplies no value or for keys minted
+// before the columns existed.
+//
 // Note: keyPrefix is NOT stored (security - reduces brute-force attack surface).
 func (s *PostgresStore) AddKey(
-	ctx context.Context, username, keyID, keyHash, name, description string, userGroups []string, subscription string, tenant string, expiresAt *time.Time, ephemeral bool,
+	ctx context.Context, username, keyID, keyHash, name, description string,
+	userGroups []string, subscription string, tenant string, expiresAt *time.Time,
+	ephemeral bool, displayName, issuer string,
 ) error {
 	if keyID == "" {
 		return ErrEmptyJTI
@@ -75,11 +82,13 @@ func (s *PostgresStore) AddKey(
 	}
 
 	query := `
-		INSERT INTO api_keys (id, username, name, description, key_hash, user_groups, subscription, tenant, status, created_at, expires_at, ephemeral)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11)
+		INSERT INTO api_keys (id, username, name, description, key_hash, user_groups, subscription, tenant, status, created_at, expires_at, ephemeral, display_name, issuer)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12, $13)
 	`
 	// Use pq.Array to handle PostgreSQL TEXT[] type
-	_, err := s.db.ExecContext(ctx, query, keyID, username, name, description, keyHash, pq.Array(userGroups), subscription, tenant, time.Now().UTC(), expiresAt, ephemeral)
+	_, err := s.db.ExecContext(ctx, query, keyID, username, name, description, keyHash,
+		pq.Array(userGroups), subscription, tenant, time.Now().UTC(), expiresAt, ephemeral,
+		displayName, issuer)
 	if err != nil {
 		return fmt.Errorf("failed to insert API key: %w", err)
 	}
@@ -142,7 +151,7 @@ func (s *PostgresStore) List(ctx context.Context, username string, params Pagina
 
 	//nolint:gosec // Dynamic WHERE clause is safe - uses parameterized queries
 	query := fmt.Sprintf(`
-		SELECT id, name, description, subscription, tenant, created_at, expires_at, status, last_used_at, ephemeral
+		SELECT id, name, description, subscription, tenant, created_at, expires_at, status, last_used_at, ephemeral, display_name, issuer
 		FROM api_keys
 		%s
 		ORDER BY created_at DESC
@@ -162,15 +171,21 @@ func (s *PostgresStore) List(ctx context.Context, username string, params Pagina
 		var k ApiKey
 		var createdAt time.Time
 		var expiresAt, lastUsedAt sql.NullTime
-		var description sql.NullString
+		var description, displayName, issuer sql.NullString
 
-		if err := rows.Scan(&k.ID, &k.Name, &description, &k.Subscription, &k.Tenant, &createdAt, &expiresAt, &k.Status, &lastUsedAt, &k.Ephemeral); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &description, &k.Subscription, &k.Tenant, &createdAt, &expiresAt, &k.Status, &lastUsedAt, &k.Ephemeral, &displayName, &issuer); err != nil {
 			return nil, fmt.Errorf("failed to scan row: %w", err)
 		}
 
 		k.CreationDate = createdAt.UTC().Format(time.RFC3339)
 		if description.Valid {
 			k.Description = description.String
+		}
+		if displayName.Valid {
+			k.DisplayName = displayName.String
+		}
+		if issuer.Valid {
+			k.Issuer = issuer.String
 		}
 		if expiresAt.Valid {
 			k.ExpirationDate = expiresAt.Time.UTC().Format(time.RFC3339)
@@ -259,6 +274,18 @@ func (s *PostgresStore) Search(
 		argPos++
 	}
 
+	// Filter by identity format: issuer recorded at mint time marks
+	// subject-claim identity; absent issuer marks a login-name identity
+	// (login-handle resolution or OpenShift token authentication).
+	if filters.IdentityFormat != nil && *filters.IdentityFormat != "" {
+		switch *filters.IdentityFormat {
+		case IdentityFormatSub:
+			whereClauses = append(whereClauses, "issuer <> ''")
+		case IdentityFormatName:
+			whereClauses = append(whereClauses, "issuer = ''")
+		}
+	}
+
 	// Build final WHERE clause
 	whereClause := ""
 	if len(whereClauses) > 0 {
@@ -285,7 +312,7 @@ func (s *PostgresStore) Search(
 
 	//nolint:gosec // Dynamic ORDER BY is safe - sort.By/Order validated against allowlist in handler
 	query := fmt.Sprintf(`
-		SELECT id, name, description, subscription, tenant, username, created_at, expires_at, %s AS status, last_used_at, ephemeral
+		SELECT id, name, description, subscription, tenant, username, created_at, expires_at, %s AS status, last_used_at, ephemeral, display_name, issuer
 		FROM api_keys
 		%s
 		%s
@@ -305,7 +332,7 @@ func (s *PostgresStore) Search(
 	for rows.Next() {
 		var key ApiKey
 		var createdAt, expiresAt, lastUsedAt sql.NullTime
-		var description sql.NullString
+		var description, displayName, issuer sql.NullString
 
 		err := rows.Scan(
 			&key.ID,
@@ -319,6 +346,8 @@ func (s *PostgresStore) Search(
 			&key.Status,
 			&lastUsedAt,
 			&key.Ephemeral,
+			&displayName,
+			&issuer,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan API key: %w", err)
@@ -330,6 +359,12 @@ func (s *PostgresStore) Search(
 		}
 		if description.Valid {
 			key.Description = description.String
+		}
+		if displayName.Valid {
+			key.DisplayName = displayName.String
+		}
+		if issuer.Valid {
+			key.Issuer = issuer.String
 		}
 		if expiresAt.Valid {
 			key.ExpirationDate = expiresAt.Time.Format(time.RFC3339)
@@ -363,7 +398,7 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 	query := `
 		SELECT id, name, description, username, subscription, tenant, created_at, expires_at,
 			CASE WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at < NOW() THEN 'expired' ELSE status END AS status,
-			last_used_at, ephemeral
+			last_used_at, ephemeral, display_name, issuer
 		FROM api_keys
 		WHERE id = $1 AND tenant = $2
 	`
@@ -372,9 +407,10 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 	var k ApiKey
 	var createdAt time.Time
 	var expiresAt, lastUsedAt sql.NullTime
-	var description sql.NullString
+	var description, displayName, issuer sql.NullString
 
-	if err := row.Scan(&k.ID, &k.Name, &description, &k.Username, &k.Subscription, &k.Tenant, &createdAt, &expiresAt, &k.Status, &lastUsedAt, &k.Ephemeral); err != nil {
+	if err := row.Scan(&k.ID, &k.Name, &description, &k.Username, &k.Subscription, &k.Tenant,
+		&createdAt, &expiresAt, &k.Status, &lastUsedAt, &k.Ephemeral, &displayName, &issuer); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrKeyNotFound
 		}
@@ -384,6 +420,12 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 	k.CreationDate = createdAt.UTC().Format(time.RFC3339)
 	if description.Valid {
 		k.Description = description.String
+	}
+	if displayName.Valid {
+		k.DisplayName = displayName.String
+	}
+	if issuer.Valid {
+		k.Issuer = issuer.String
 	}
 	if expiresAt.Valid {
 		k.ExpirationDate = expiresAt.Time.UTC().Format(time.RFC3339)
@@ -398,7 +440,7 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 // GetByHash looks up an API key by its SHA-256 hash (critical path for validation).
 func (s *PostgresStore) GetByHash(ctx context.Context, keyHash string) (*ApiKey, error) {
 	query := `
-		SELECT id, username, name, description, user_groups, subscription, tenant, status, expires_at, last_used_at, ephemeral
+		SELECT id, username, name, description, user_groups, subscription, tenant, status, expires_at, last_used_at, ephemeral, display_name, issuer
 		FROM api_keys
 		WHERE key_hash = $1 AND tenant = $2
 	`
@@ -406,11 +448,13 @@ func (s *PostgresStore) GetByHash(ctx context.Context, keyHash string) (*ApiKey,
 
 	var k ApiKey
 	var expiresAt, lastUsedAt sql.NullTime
-	var description sql.NullString
+	var description, displayName, issuer sql.NullString
 	var userGroups []string
 
 	// Use pq.Array to scan PostgreSQL TEXT[] into []string
-	if err := row.Scan(&k.ID, &k.Username, &k.Name, &description, pq.Array(&userGroups), &k.Subscription, &k.Tenant, &k.Status, &expiresAt, &lastUsedAt, &k.Ephemeral); err != nil {
+	if err := row.Scan(&k.ID, &k.Username, &k.Name, &description, pq.Array(&userGroups),
+		&k.Subscription, &k.Tenant, &k.Status, &expiresAt, &lastUsedAt, &k.Ephemeral, &displayName,
+		&issuer); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrKeyNotFound
 		}
@@ -419,6 +463,12 @@ func (s *PostgresStore) GetByHash(ctx context.Context, keyHash string) (*ApiKey,
 
 	if description.Valid {
 		k.Description = description.String
+	}
+	if displayName.Valid {
+		k.DisplayName = displayName.String
+	}
+	if issuer.Valid {
+		k.Issuer = issuer.String
 	}
 	// user_groups is now directly scanned as []string - no JSON parsing needed
 	k.Groups = userGroups

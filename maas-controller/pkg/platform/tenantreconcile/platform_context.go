@@ -17,6 +17,18 @@ const (
 	// AnnotationAITenantNamespace identifies the namespace of the owning AITenant.
 	AnnotationAITenantNamespace = "maas.opendatahub.io/aitenant-namespace"
 
+	// AnnotationUseOIDCSub opts a tenant out of resolving OIDC identity from
+	// the token's subject claim (sub). When set to "false", the tenant keeps
+	// the legacy login-handle identity resolution; absent or any other value
+	// uses subject-claim resolution: gateway identity expressions select sub,
+	// API key minting captures the token issuer, and new keys store the
+	// subject-based identity. The AITenant controller adds the "false" value
+	// automatically to tenants that predate subject-claim defaulting so their
+	// behavior is unchanged on upgrade; removing the annotation adopts
+	// subject-claim resolution. The value is only meaningful for tenants with
+	// external OIDC configured.
+	AnnotationUseOIDCSub = "maas.opendatahub.io/use-oidc-sub"
+
 	tenantNamespacePrefix = "ai-tenant-"
 )
 
@@ -26,7 +38,12 @@ const (
 type PlatformContext struct {
 	GatewayRef   maasv1alpha1.TenantGatewayRef
 	ExternalOIDC *maasv1alpha1.TenantExternalOIDCConfig
-	Source       string
+	// UseOIDCSub reports whether the owning AITenant uses subject-claim (sub)
+	// based OIDC identity resolution. It is the default for AITenant-managed
+	// tenants and is disabled only when AnnotationUseOIDCSub is set to
+	// "false"; legacy tenants always resolve false.
+	UseOIDCSub bool
+	Source     string
 }
 
 // ResolvePlatformContext resolves gateway and OIDC values for a tenant config object.
@@ -94,6 +111,7 @@ func resolveAITenantPlatformContext(ctx context.Context, c client.Reader, tenant
 	return PlatformContext{
 		GatewayRef:   ref,
 		ExternalOIDC: aitenant.Spec.OIDC.DeepCopy(),
+		UseOIDCSub:   annotationValue(&aitenant, AnnotationUseOIDCSub) != "false",
 		Source:       "aitenant",
 	}, nil
 }

@@ -45,7 +45,9 @@ var _ MetadataStore = (*MockStore)(nil)
 // ephemeral marks the key as short-lived for programmatic use.
 // Note: keyPrefix is NOT stored (security - reduces brute-force attack surface).
 func (m *MockStore) AddKey(
-	ctx context.Context, username, keyID, keyHash, name, description string, userGroups []string, subscription string, tenant string, expiresAt *time.Time, ephemeral bool,
+	ctx context.Context, username, keyID, keyHash, name, description string,
+	userGroups []string, subscription string, tenant string, expiresAt *time.Time,
+	ephemeral bool, displayName, issuer string,
 ) error {
 	if keyID == "" {
 		return ErrEmptyJTI
@@ -71,6 +73,8 @@ func (m *MockStore) AddKey(
 			ID:           keyID,
 			Name:         name,
 			Description:  description,
+			DisplayName:  displayName,
+			Issuer:       issuer,
 			Subscription: subscription,
 			Tenant:       tenant,
 			Groups:       userGroups,
@@ -352,6 +356,26 @@ func (m *MockStore) Search(
 		for _, k := range allKeys {
 			if k.Subscription == sub {
 				filtered = append(filtered, k)
+			}
+		}
+		allKeys = filtered
+	}
+
+	// Filter by identity format: issuer recorded at mint time marks
+	// subject-claim identity; absent issuer marks a login-name identity
+	// (login-handle resolution or OpenShift token authentication).
+	if filters.IdentityFormat != nil && *filters.IdentityFormat != "" {
+		filtered := allKeys[:0]
+		for _, k := range allKeys {
+			switch *filters.IdentityFormat {
+			case IdentityFormatSub:
+				if k.Issuer != "" {
+					filtered = append(filtered, k)
+				}
+			case IdentityFormatName:
+				if k.Issuer == "" {
+					filtered = append(filtered, k)
+				}
 			}
 		}
 		allKeys = filtered

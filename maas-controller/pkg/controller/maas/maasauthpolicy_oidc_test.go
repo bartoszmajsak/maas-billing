@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -320,20 +321,46 @@ func TestFetchOIDCConfig_EmptyClientID(t *testing.T) {
 }
 
 func TestCELExpressions_SupportOIDC(t *testing.T) {
-	// Test that CEL expressions include OIDC identity fields
-	assert.Contains(t, celUserID, "auth.identity.preferred_username",
-		"celUserID should check for OIDC preferred_username")
-	assert.Contains(t, celUserID, "auth.identity.sub",
-		"celUserID should check for OIDC sub claim")
-	assert.Contains(t, celUserID, "auth.identity.user.username",
-		"celUserID should fall back to K8s user.username")
+	// Test that CEL expressions include OIDC identity fields.
+	// Both modes share the API key and K8s branches; only the OIDC claim differs.
+	for _, tc := range []struct {
+		name   string
+		useSub bool
+	}{
+		{"sub mode", true},
+		{"legacy mode", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Contains(t, celUserID(tc.useSub), "auth.identity.user.username",
+				"celUserID should fall back to K8s user.username")
+			assert.Contains(t, celUsername(tc.useSub), "auth.identity.user.username",
+				"celUsername should fall back to K8s user.username")
+			assert.Contains(t, celUserID(tc.useSub), "auth.metadata.apiKeyValidation.userId",
+				"celUserID should use the API key validation userId")
+			assert.Contains(t, celUsername(tc.useSub), "auth.metadata.apiKeyValidation.username",
+				"celUsername should use the API key validation username")
+		})
+	}
 
-	assert.Contains(t, celUsername, "auth.identity.preferred_username",
-		"celUsername should check for OIDC preferred_username")
-	assert.Contains(t, celUsername, "auth.identity.sub",
+	// In sub mode the subject claim carries identity and the login handle is
+	// not consulted for identity.
+	assert.Contains(t, celUserID(true), "auth.identity.sub",
+		"celUserID should check for OIDC sub claim")
+	assert.Contains(t, celUsername(true), "auth.identity.sub",
 		"celUsername should check for OIDC sub claim")
-	assert.Contains(t, celUsername, "auth.identity.user.username",
-		"celUsername should fall back to K8s user.username")
+	assert.NotContains(t, celUsername(true), "preferred_username",
+		"X-MaaS-Username expression should use sub, not the login handle")
+	assert.NotContains(t, celUserID(true), "preferred_username",
+		"celUserID expression should use sub, not the login handle")
+
+	// In legacy mode the login-handle claim carries identity, with the
+	// subject claim as fallback when the handle is absent.
+	assert.Contains(t, celUsername(false), "auth.identity.preferred_username",
+		"legacy celUsername should check for the login-handle claim")
+	subIdx := findSubstring(celUsername(false), "auth.identity.sub")
+	handleIdx := findSubstring(celUsername(false), "auth.identity.preferred_username")
+	assert.True(t, handleIdx >= 0 && subIdx > handleIdx,
+		"legacy celUsername should prefer the login handle over the subject claim")
 
 	assert.Contains(t, celGroups, "auth.identity.groups",
 		"celGroups should check for OIDC groups claim")
@@ -351,37 +378,52 @@ func TestCELExpressions_SupportOIDC(t *testing.T) {
 		"X-MaaS-Group expression should validate OIDC groups before JSON string construction")
 	assert.Contains(t, celTokenGroupsHeaderJSON, safeGroupNamePattern,
 		"X-MaaS-Group expression should use the safe group-name pattern")
+
+	// Display name is display-only metadata sourced from the IdP's display-name
+	// claim, falling back to the login handle; it never carries identity.
+	assert.Contains(t, celDisplayName, "auth.identity.name",
+		"X-MaaS-Display-Name expression should use the display-name claim")
+	assert.Contains(t, celDisplayName, "auth.identity.preferred_username",
+		"X-MaaS-Display-Name expression should fall back to the login handle")
 }
 
 func TestCELExpressions_UserIDVsUsername(t *testing.T) {
-	// Test that celUserID uses userId (UUID for cache keys)
-	assert.Contains(t, celUserID, "auth.metadata.apiKeyValidation.userId",
-		"celUserID should use userId for API key cache keys (UUID)")
+	for _, useSub := range []bool{true, false} {
+		// Test that celUserID uses userId (UUID for cache keys)
+		assert.Contains(t, celUserID(useSub), "auth.metadata.apiKeyValidation.userId",
+			"celUserID should use userId for API key cache keys (UUID)")
 
-	// Test that celUsername uses username (service account name for authz)
-	assert.Contains(t, celUsername, "auth.metadata.apiKeyValidation.username",
-		"celUsername should use username for API key authorization (service account name)")
+		// Test that celUsername uses username (service account name for authz)
+		assert.Contains(t, celUsername(useSub), "auth.metadata.apiKeyValidation.username",
+			"celUsername should use username for API key authorization (service account name)")
 
-	// Verify celUserID does NOT use .username (it should use .userId)
-	assert.NotContains(t, celUserID, "apiKeyValidation.username",
-		"celUserID should NOT use username field")
+		// Verify celUserID does NOT use .username (it should use .userId)
+		assert.NotContains(t, celUserID(useSub), "apiKeyValidation.username",
+			"celUserID should NOT use username field")
 
-	// Verify celUsername does NOT use .userId (it should use .username)
-	assert.NotContains(t, celUsername, "apiKeyValidation.userId",
-		"celUsername should NOT use userId field")
+		// Verify celUsername does NOT use .userId (it should use .username)
+		assert.NotContains(t, celUsername(useSub), "apiKeyValidation.userId",
+			"celUsername should NOT use userId field")
+	}
 }
 
 func TestCELExpressions_OrderMatters(t *testing.T) {
 	// Verify that OIDC checks come before K8s checks
 	// This is important because OIDC and K8s identity structures differ
 
-	// For username: should check preferred_username before user.username
-	preferredIdx := findSubstring(celUserID, "preferred_username")
-	userUsernameIdx := findSubstring(celUserID, "user.username")
-	assert.True(t, preferredIdx >= 0, "should check for preferred_username")
-	assert.True(t, userUsernameIdx >= 0, "should check for user.username")
-	assert.True(t, preferredIdx < userUsernameIdx,
-		"should check preferred_username (OIDC) before user.username (K8s)")
+	// For username: the OIDC claim is checked before user.username in both modes
+	for _, useSub := range []bool{true, false} {
+		oidcClaim := "auth.identity.sub"
+		if !useSub {
+			oidcClaim = "auth.identity.preferred_username"
+		}
+		oidcIdx := findSubstring(celUserID(useSub), oidcClaim)
+		userUsernameIdx := findSubstring(celUserID(useSub), "user.username")
+		assert.True(t, oidcIdx >= 0, "should check for the OIDC identity claim")
+		assert.True(t, userUsernameIdx >= 0, "should check for user.username")
+		assert.True(t, oidcIdx < userUsernameIdx,
+			"should check the OIDC claim before user.username (K8s)")
+	}
 
 	// For groups: should check auth.identity.groups before auth.identity.user.groups
 	identityGroupsIdx := findSubstring(celGroups, "auth.identity.groups")
@@ -473,4 +515,195 @@ func findSubstring(s, substr string) int {
 		}
 	}
 	return -1
+}
+
+// TestBuildGatewayAuthPolicySpec_IdentityModeHeaders verifies that the gateway
+// policy selects the tenant-configured OIDC identity claim for the
+// X-MaaS-Username header and injects issuer headers only for subject-claim
+// (use-oidc-sub) tenants.
+func TestBuildGatewayAuthPolicySpec_IdentityModeHeaders(t *testing.T) {
+	r := &MaaSAuthPolicyReconciler{
+		ClusterAudience:  "https://kubernetes.default.svc",
+		MetadataCacheTTL: 60,
+		AuthzCacheTTL:    60,
+	}
+
+	oidc := &oidcConfig{
+		IssuerURL: "https://keycloak.example.com/realms/test",
+		ClientID:  "maas-client",
+		TTL:       300,
+	}
+
+	t.Run("sub mode", func(t *testing.T) {
+		oidc.UseOIDCSub = true
+		spec := r.buildGatewayAuthPolicySpec("{}", oidc, false, "", "models-as-a-service", "test-gateway-ns", "test-gateway")
+		obj := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+
+		expr, found, err := unstructured.NestedString(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Username-Token", "plain", "expression")
+		require.NoError(t, err)
+		require.True(t, found, "X-MaaS-Username-Token header should exist")
+		assert.Contains(t, expr, "auth.identity.sub",
+			"sub mode should resolve identity from the subject claim")
+		assert.NotContains(t, expr, "preferred_username",
+			"sub mode should not consult the login handle for identity")
+
+		_, found, err = unstructured.NestedMap(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Issuer-Token")
+		require.NoError(t, err)
+		assert.True(t, found, "sub mode should inject X-MaaS-Issuer for token traffic")
+
+		_, found, err = unstructured.NestedMap(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Issuer")
+		require.NoError(t, err)
+		assert.True(t, found, "sub mode should inject X-MaaS-Issuer for API key traffic")
+	})
+
+	t.Run("legacy mode", func(t *testing.T) {
+		oidc.UseOIDCSub = false
+		spec := r.buildGatewayAuthPolicySpec("{}", oidc, false, "", "models-as-a-service", "test-gateway-ns", "test-gateway")
+		obj := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+
+		expr, found, err := unstructured.NestedString(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Username-Token", "plain", "expression")
+		require.NoError(t, err)
+		require.True(t, found, "X-MaaS-Username-Token header should exist")
+		assert.Contains(t, expr, "auth.identity.preferred_username",
+			"legacy mode should resolve identity from the login-handle claim")
+
+		_, found, err = unstructured.NestedMap(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Issuer-Token")
+		require.NoError(t, err)
+		assert.False(t, found, "legacy mode should not inject issuer headers")
+
+		_, found, err = unstructured.NestedMap(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Issuer")
+		require.NoError(t, err)
+		assert.False(t, found, "legacy mode should not inject issuer headers")
+	})
+
+	t.Run("no OIDC config defaults to legacy", func(t *testing.T) {
+		spec := r.buildGatewayAuthPolicySpec("{}", nil, false, "", "models-as-a-service", "test-gateway-ns", "test-gateway")
+		obj := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+
+		expr, found, err := unstructured.NestedString(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Username-Token", "plain", "expression")
+		require.NoError(t, err)
+		require.True(t, found, "X-MaaS-Username-Token header should exist")
+		assert.Contains(t, expr, "auth.identity.preferred_username",
+			"tenants without OIDC configuration keep the legacy identity expression")
+
+		_, found, err = unstructured.NestedMap(obj.Object,
+			"spec", "defaults", "rules", "response", "success", "headers", "X-MaaS-Issuer-Token")
+		require.NoError(t, err)
+		assert.False(t, found, "tenants without OIDC configuration get no issuer headers")
+	})
+}
+
+// TestFetchOIDCConfig_UseOIDCSub verifies that fetchOIDCConfig propagates the
+// AITenant use-oidc-sub annotation into the resolved OIDC configuration.
+func TestFetchOIDCConfig_UseOIDCSub(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, maasv1alpha1.AddToScheme(scheme))
+
+	newTenant := func(annotations map[string]string) *maasv1alpha1.Tenant {
+		return &maasv1alpha1.Tenant{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      maasv1alpha1.TenantInstanceName,
+				Namespace: "models-as-a-service",
+				Labels: map[string]string{
+					"maas.opendatahub.io/managed-by-aitenant": "true",
+					"maas.opendatahub.io/tenant-name":         "default",
+					"maas.opendatahub.io/tenant-namespace":    "models-as-a-service",
+				},
+				Annotations: map[string]string{
+					"maas.opendatahub.io/aitenant-name":      "default",
+					"maas.opendatahub.io/aitenant-namespace": "models-as-a-service",
+				},
+			},
+		}
+	}
+	newAITenant := func(annotations map[string]string) *maasv1alpha1.AITenant {
+		return &maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "default",
+				Namespace:   "models-as-a-service",
+				Annotations: annotations,
+			},
+			Spec: maasv1alpha1.AITenantSpec{
+				OIDC: &maasv1alpha1.TenantExternalOIDCConfig{
+					IssuerURL: "https://keycloak.example.com/realms/test",
+					ClientID:  "maas-client",
+					TTL:       300,
+				},
+			},
+			Status: maasv1alpha1.AITenantStatus{
+				GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: "test-gateway-ns", Name: "test-gateway"},
+			},
+		}
+	}
+
+	cases := []struct {
+		name    string
+		annot   map[string]string
+		wantSub bool
+	}{
+		{"annotation true", map[string]string{"maas.opendatahub.io/use-oidc-sub": "true"}, true},
+		{"no annotation", nil, true},
+		{"annotation false", map[string]string{"maas.opendatahub.io/use-oidc-sub": "false"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(newTenant(nil), newAITenant(tc.annot)).Build()
+			r := &MaaSAuthPolicyReconciler{Client: client, Scheme: scheme, TenantNamespace: "models-as-a-service"}
+			config := r.fetchOIDCConfig(context.Background(), logr.Discard(), "models-as-a-service")
+			require.NotNil(t, config)
+			assert.Equal(t, tc.wantSub, config.UseOIDCSub)
+		})
+	}
+}
+
+// TestBuildGatewayAuthPolicySpec_IdentityModeRego verifies that the OPA
+// model-access rule resolves non-API-key usernames from the
+// tenant-configured identity claim: the subject claim in sub mode, the
+// login-handle claim (with subject fallback) in legacy mode.
+func TestBuildGatewayAuthPolicySpec_IdentityModeRego(t *testing.T) {
+	r := &MaaSAuthPolicyReconciler{
+		ClusterAudience:  "https://kubernetes.default.svc",
+		MetadataCacheTTL: 60,
+		AuthzCacheTTL:    60,
+	}
+
+	oidc := &oidcConfig{
+		IssuerURL: "https://keycloak.example.com/realms/test",
+		ClientID:  "maas-client",
+		TTL:       300,
+	}
+
+	getRego := func(t *testing.T, useSub bool) string {
+		t.Helper()
+		oidc.UseOIDCSub = useSub
+		spec := r.buildGatewayAuthPolicySpec("{}", oidc, false, "", "models-as-a-service", "test-gateway-ns", "test-gateway")
+		obj := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+		rego, found, err := unstructured.NestedString(obj.Object,
+			"spec", "defaults", "rules", "authorization", "require-group-membership", "opa", "rego")
+		require.NoError(t, err)
+		require.True(t, found, "require-group-membership rego should exist")
+		return rego
+	}
+
+	t.Run("sub mode", func(t *testing.T) {
+		rego := getRego(t, true)
+		assert.Contains(t, rego, "else := input.auth.identity.sub\n\t{ object.get(input.auth, \"identity\", {}).sub != \"\" }\nelse := input.auth.identity.user.username",
+			"sub mode should resolve username from the subject claim before the K8s fallback")
+		assert.NotContains(t, rego, "input.auth.identity.preferred_username",
+			"sub mode should not consult the login handle in the model-access rule")
+	})
+
+	t.Run("legacy mode", func(t *testing.T) {
+		rego := getRego(t, false)
+		assert.Contains(t, rego, "else := input.auth.identity.preferred_username\n\t{ object.get(input.auth, \"identity\", {}).preferred_username != \"\" }\nelse := input.auth.identity.sub",
+			"legacy mode should resolve username from the login-handle claim with subject fallback")
+	})
 }

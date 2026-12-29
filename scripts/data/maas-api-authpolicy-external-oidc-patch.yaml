@@ -80,9 +80,7 @@ spec:
               expression: >-
                 (has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ?
                 auth.metadata.apiKeyValidation.username :
-                (has(auth.identity.preferred_username) ?
-                auth.identity.preferred_username :
-                (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username))
+                (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username)
           X-MaaS-Group:
             plain:
               expression: >-

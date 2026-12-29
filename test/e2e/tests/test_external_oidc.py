@@ -389,15 +389,13 @@ class TestOIDCTokenClaims:
             f"Expected alice_lead to be in 'Engineering' group, got: {groups}"
         )
 
-    def test_token_contains_preferred_username(self):
-        """Token should contain the preferred_username claim."""
+    def test_token_contains_sub(self):
+        """Token should contain the sub claim (the trusted OIDC identity)."""
         token = _request_oidc_token()
         payload = _decode_jwt_payload(token)
 
-        username = payload.get("preferred_username")
-        assert username == _required_env("OIDC_USERNAME"), (
-            f"Expected preferred_username={_required_env('OIDC_USERNAME')}, got: {username}"
-        )
+        sub = payload.get("sub")
+        assert sub, f"Expected non-empty 'sub' claim in token, got claims: {list(payload.keys())}"
 
     def test_different_users_have_different_groups(self):
         """alice_lead and bob_sre should have different group memberships."""
@@ -684,17 +682,18 @@ class TestOIDCAPIKeyLifecycle:
         )
         log.info(f"API key {key_id} create→revoke lifecycle completed")
 
-    def test_api_key_owner_matches_oidc_username(self, maas_api_base_url: str):
-        """API key's owner field reflects the preferred_username from the OIDC token.
+    def test_api_key_owner_matches_oidc_sub(self, maas_api_base_url: str):
+        """API key's owner field reflects the sub claim from the OIDC token.
 
-        Verifies that the identity extracted from the JWT (preferred_username
-        claim) is stored as the key's owner when the key is minted. This
-        ensures identity propagation from OIDC → API key creation → stored
-        metadata works end-to-end.
+        Verifies that the identity extracted from the JWT (sub claim — the
+        stable, unique subject identifier) is stored as the key's owner when
+        the key is minted. This ensures
+        identity propagation from OIDC → API key creation → stored metadata
+        works end-to-end.
         """
         token = _request_oidc_token()
-        expected_username = _decode_jwt_payload(token).get("preferred_username")
-        assert expected_username, "OIDC token is missing preferred_username claim"
+        expected_sub = _decode_jwt_payload(token).get("sub")
+        assert expected_sub, "OIDC token is missing sub claim"
 
         key_data = _create_oidc_api_key(
             maas_api_base_url, token,
@@ -715,13 +714,13 @@ class TestOIDCAPIKeyLifecycle:
             )
             data = response.json()
             owner = data.get("owner") or data.get("username") or data.get("userId")
-            assert owner == expected_username, (
-                f"Expected API key owner to be '{expected_username}' "
-                f"(preferred_username from OIDC token), got '{owner}'. "
+            assert owner == expected_sub, (
+                f"Expected API key owner to be '{expected_sub}' "
+                f"(sub from OIDC token), got '{owner}'. "
                 f"Full response: {data}"
             )
             log.info(
-                f"API key owner '{owner}' correctly matches OIDC preferred_username"
+                f"API key owner '{owner}' correctly matches OIDC sub"
             )
         finally:
             _oidc_request_with_retry(
