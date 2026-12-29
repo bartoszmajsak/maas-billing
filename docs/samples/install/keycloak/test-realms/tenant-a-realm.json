@@ -120,6 +120,8 @@
   "users": [
     {
       "username": "alice_lead",
+      "firstName": "Alice",
+      "lastName": "Lead",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -128,6 +130,8 @@
     },
     {
       "username": "bob_sre",
+      "firstName": "Bob",
+      "lastName": "SRE",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -136,6 +140,8 @@
     },
     {
       "username": "evil_user",
+      "firstName": "Evil",
+      "lastName": "User",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -144,6 +150,8 @@
     },
     {
       "username": "dave_noaccess",
+      "firstName": "Dave",
+      "lastName": "Noaccess",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],

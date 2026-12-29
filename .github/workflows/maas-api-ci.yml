@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'maas-api/**'
+      # TestUsesOIDCSubjectInSync runs the controller's cases.
+      - 'maas-controller/pkg/platform/tenantreconcile/testdata/oidc_identity_mode.json'
       - '.github/workflows/maas-api-ci.yml'
 
 permissions:

@@ -18,10 +18,13 @@ package maas
 
 import (
 	"context"
+	"maps"
 	"testing"
 
 	"github.com/go-logr/logr"
+	authorinocel "github.com/kuadrant/authorino/pkg/expressions/cel"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -355,21 +358,336 @@ func TestFetchOIDCConfig_AccessTokenPurposePair(t *testing.T) {
 	assert.Nil(t, config, "purpose claim and value must be configured together")
 }
 
+// The claim follows the AITenant, and stays the login name until its controller has recorded a choice.
+func TestFetchOIDCConfig_UseOIDCSub(t *testing.T) {
+	const namespace = "ai-tenant-team-a"
+	recorded := []metav1.Condition{{Type: tenantreconcile.ConditionOIDCIdentityModeDefaulted, Status: metav1.ConditionTrue}}
+
+	for name, tc := range map[string]struct {
+		annotations map[string]string
+		conditions  []metav1.Condition
+		want        bool
+	}{
+		"not recorded yet":        {want: false},
+		"recorded":                {conditions: recorded, want: true},
+		"recorded, opted out":     {conditions: recorded, annotations: map[string]string{tenantreconcile.AnnotationUseOIDCSub: "false"}, want: false},
+		"recorded, explicit true": {conditions: recorded, annotations: map[string]string{tenantreconcile.AnnotationUseOIDCSub: "true"}, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := maasAuthPolicyOIDCTestScheme(t)
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+				&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+					Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+					Namespace: namespace,
+					Labels: map[string]string{
+						tenantreconcile.LabelManagedByAITenant: "true",
+						tenantreconcile.LabelTenantName:        "team-a",
+						tenantreconcile.LabelTenantNamespace:   namespace,
+					},
+					Annotations: map[string]string{
+						tenantreconcile.AnnotationAITenantName:      "team-a",
+						tenantreconcile.AnnotationAITenantNamespace: tenantreconcile.DefaultAITenantNamespace,
+					},
+				}},
+				&maasv1alpha1.AITenant{
+					ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, Annotations: tc.annotations},
+					Spec: maasv1alpha1.AITenantSpec{OIDC: &maasv1alpha1.TenantExternalOIDCConfig{
+						IssuerURL: "https://keycloak.example.com/realms/test", ClientID: "maas-client", TTL: 300,
+					}},
+					Status: maasv1alpha1.AITenantStatus{
+						GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: "test-gateway-ns", Name: "test-gateway"},
+						Conditions: tc.conditions,
+					},
+				},
+			).Build()
+			reconciler := &MaaSAuthPolicyReconciler{
+				Client: client, Scheme: scheme, TenantNamespace: "models-as-a-service", TenantNamespaceDiscoveryEnabled: true,
+			}
+
+			config := reconciler.fetchOIDCConfig(t.Context(), logr.Discard(), namespace)
+
+			require.NotNil(t, config)
+			assert.Equal(t, tc.want, config.UseOIDCSub)
+		})
+	}
+}
+
+// The user name of a JWT comes from its own claims, user.username is for TokenReview.
+func TestTokenUsernameFollowsIdentityType(t *testing.T) {
+	identity := map[string]any{
+		"iss":  "https://keycloak.example.com/realms/test",
+		"user": map[string]any{"username": "kubernetes-user"},
+	}
+	authorizationJSON := gatewayAuthorizationJSON(t, map[string]any{"auth": map[string]any{"identity": identity}})
+
+	for name, expression := range map[string]string{"login name": celTokenLoginName, "subject": celTokenSubject} {
+		t.Run(name, func(t *testing.T) {
+			value, err := compileAuthorinoCEL(t, expression).ResolveFor(authorizationJSON)
+
+			require.Error(t, err)
+			assert.Nil(t, value)
+		})
+	}
+}
+
+// Authorino cancels a priority group when one of its headers or filters fails, so the user name
+// shares its group only with the issuer: maas-api needs both for the owner of an API key, and
+// the issuer cannot fail.
+func TestBuildGatewayAuthPolicySpec_UsernameHasItsOwnPriority(t *testing.T) {
+	obj := gatewayAuthPolicySpecTestObject(t, &oidcConfig{IssuerURL: "https://issuer.example.com", ClientID: "maas-client", UseOIDCSub: true})
+	const username, issuer = "X-MaaS-Username-Token", "X-MaaS-Issuer"
+	owner := map[string]any{}
+	var others []any
+	for _, kind := range []string{"headers", "filters"} {
+		for name, config := range nestedMapRequired(t, obj, "spec", "defaults", "rules", "response", "success", kind) {
+			config, ok := config.(map[string]any)
+			require.True(t, ok)
+			if name == username || name == issuer {
+				owner[name] = config["priority"]
+				continue
+			}
+			others = append(others, config["priority"])
+		}
+	}
+
+	require.NotNil(t, owner[username])
+	assert.Equal(t, owner[username], owner[issuer])
+	assert.NotContains(t, others, owner[username])
+}
+
+// The claim that identifies an external OIDC user is the same in the headers for maas-api, in the
+// subscription selection and in the rate limits. The name and the issuer are only sent to where
+// API keys are created.
+func TestBuildGatewayAuthPolicySpec_OIDCIdentityMode(t *testing.T) {
+	const (
+		issuer    = "https://issuer.example.com/realms/test"
+		subject   = "7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11"
+		keysPath  = "/maas-api/v1/api-keys"
+		modelPath = "/llm/model-a/v1/chat/completions"
+		notSent   = "<not sent>"
+	)
+	jwt := func(name any) map[string]any {
+		return map[string]any{"iss": issuer, "sub": subject, "azp": "maas-client", "preferred_username": "alice", "name": name}
+	}
+	withLoginName := func(loginName any) map[string]any {
+		claims := jwt("Alice")
+		claims["preferred_username"] = loginName
+		return claims
+	}
+	withSubject := func(claims map[string]any, value any) map[string]any {
+		claims["sub"] = value
+		return claims
+	}
+	tokenReview := map[string]any{"user": map[string]any{"username": "system:serviceaccount:ns:sa"}}
+
+	for name, tc := range map[string]struct {
+		useOIDCSub bool
+		path       string
+		identity   map[string]any
+
+		wantUsername    string
+		wantDisplayName string
+		wantIssuer      string
+	}{
+		"login name on a model route": {
+			path: modelPath, identity: jwt("Alice"), wantUsername: "alice", wantDisplayName: notSent, wantIssuer: notSent,
+		},
+		"subject on a model route": {
+			useOIDCSub: true, path: modelPath, identity: jwt("Alice"), wantUsername: subject, wantDisplayName: notSent, wantIssuer: notSent,
+		},
+		// Without an issuer, maas-api stores a key as owned by a login name.
+		"login name creates an API key": {
+			path: keysPath, identity: jwt("Alice Łąka"), wantUsername: "alice", wantDisplayName: "Alice Łąka", wantIssuer: notSent,
+		},
+		"subject creates an API key": {
+			useOIDCSub: true, path: keysPath, identity: jwt("Alice Łąka"), wantUsername: subject, wantDisplayName: "Alice Łąka", wantIssuer: issuer,
+		},
+		"name with a control character": {
+			useOIDCSub: true, path: keysPath, identity: jwt("Alice\r\nX-MaaS-Issuer: https://other.example.com"),
+			wantUsername: subject, wantDisplayName: "alice", wantIssuer: issuer,
+		},
+		"name that is not text": {
+			useOIDCSub: true, path: keysPath, identity: jwt(map[string]any{"first": "Alice"}),
+			wantUsername: subject, wantDisplayName: "alice", wantIssuer: issuer,
+		},
+		"empty login name": {
+			path: modelPath, identity: withLoginName(""), wantUsername: subject, wantDisplayName: notSent, wantIssuer: notSent,
+		},
+		"null login name": {
+			path: modelPath, identity: withLoginName(nil), wantUsername: subject, wantDisplayName: notSent, wantIssuer: notSent,
+		},
+		"login name that is not text": {
+			path: keysPath, identity: withLoginName([]any{"bob"}), wantUsername: subject, wantDisplayName: "Alice", wantIssuer: notSent,
+		},
+		// A plain header would carry "<nil>" for null, which is a user name to maas-api.
+		"null subject": {
+			useOIDCSub: true, path: keysPath, identity: withSubject(jwt("Alice"), nil), wantUsername: "", wantDisplayName: "Alice", wantIssuer: issuer,
+		},
+		"no login name and a subject that is not text": {
+			path: keysPath, identity: withSubject(withLoginName(nil), []any{"alice"}), wantUsername: "", wantDisplayName: "Alice", wantIssuer: notSent,
+		},
+		"Kubernetes user in a tenant that uses the subject": {
+			useOIDCSub: true, path: keysPath, identity: tokenReview,
+			wantUsername: "system:serviceaccount:ns:sa",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			policy := gatewayAuthPolicySpecTestObject(t, &oidcConfig{IssuerURL: issuer, ClientID: "maas-client", TTL: 300, UseOIDCSub: tc.useOIDCSub})
+			authorization := "Bearer header.payload.signature"
+			if _, isJWT := tc.identity["iss"]; !isJWT {
+				authorization = "Bearer opaque"
+			}
+			authorizationJSON := gatewayAuthorizationJSON(t, map[string]any{
+				"request": map[string]any{"path": tc.path, "headers": map[string]any{"authorization": authorization}},
+				"auth":    map[string]any{"identity": tc.identity},
+			})
+			header := func(name string) any {
+				value, sent := resolveSuccessHeader(t, policy, name, authorizationJSON)
+				if !sent {
+					return notSent
+				}
+				return value
+			}
+
+			assert.Equal(t, tc.wantUsername, header("X-MaaS-Username-Token"))
+			assert.Equal(t, tc.wantDisplayName, header("X-MaaS-Display-Name"))
+			assert.Equal(t, tc.wantIssuer, header("X-MaaS-Issuer"))
+
+			if tc.path != modelPath {
+				return
+			}
+			rateLimitUser, err := compileAuthorinoCEL(t, nestedStringRequired(t, policy,
+				"spec", "defaults", "rules", "response", "success", "filters", "identity", "json", "properties", "userid", "expression")).ResolveFor(authorizationJSON)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantUsername, rateLimitUser)
+			selection, err := compileAuthorinoCEL(t, nestedStringRequired(t, policy,
+				"spec", "defaults", "rules", "metadata", "subscription-info", "http", "body", "expression")).ResolveFor(authorizationJSON)
+			require.NoError(t, err)
+			body, ok := selection.(map[string]any)
+			require.True(t, ok, "request body is %T", selection)
+			assert.Equal(t, tc.wantUsername, body["username"])
+		})
+	}
+}
+
+// maas-api takes user name and issuer together for the owner of an API key. A tenant that uses
+// the subject sends both with every request for keys, also for a token without aud, which has
+// no identity envelope. A tenant that uses the login name sends no issuer.
+func TestBuildGatewayAuthPolicySpec_SendsKeyOwner(t *testing.T) {
+	const issuer = "https://issuer.example.com/realms/test"
+	withoutAudience := map[string]any{"iss": issuer, "sub": "subject-1", "azp": "maas-client", "preferred_username": "alice"}
+	withAudience := maps.Clone(withoutAudience)
+	withAudience["aud"] = "maas-client"
+	policyFor := func(useOIDCSub bool) *unstructured.Unstructured {
+		return gatewayAuthPolicySpecTestObject(t, &oidcConfig{IssuerURL: issuer, ClientID: "maas-client", TTL: 300, UseOIDCSub: useOIDCSub})
+	}
+	subject, loginName := policyFor(true), policyFor(false)
+
+	for _, path := range []string{
+		"/maas-api/v1/api-keys",
+		"/maas-api/v1/api-keys/search",
+		"/maas-api/v1/api-keys/bulk-revoke",
+		"/maas-api/v1/api-keys/7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11",
+		"/v1/api-keys/search",
+	} {
+		for name, claims := range map[string]map[string]any{"token with aud": withAudience, "token without aud": withoutAudience} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				authorizationJSON := gatewayAuthorizationJSON(t, map[string]any{
+					"request": map[string]any{"path": path, "headers": map[string]any{"authorization": "Bearer header.payload.signature"}},
+					"auth":    map[string]any{"identity": claims},
+				})
+
+				username, _ := resolveSuccessHeader(t, subject, "X-MaaS-Username-Token", authorizationJSON)
+				assert.Equal(t, "subject-1", username)
+				sentIssuer, _ := resolveSuccessHeader(t, subject, "X-MaaS-Issuer", authorizationJSON)
+				assert.Equal(t, issuer, sentIssuer)
+
+				username, _ = resolveSuccessHeader(t, loginName, "X-MaaS-Username-Token", authorizationJSON)
+				assert.Equal(t, "alice", username)
+				_, sent := resolveSuccessHeader(t, loginName, "X-MaaS-Issuer", authorizationJSON)
+				assert.False(t, sent, "a login name has no issuer")
+			})
+		}
+	}
+}
+
+// A null claim made the group header fail, and Authorino then dropped other headers at random.
+func TestBuildGatewayAuthPolicySpec_OIDCNullGroups(t *testing.T) {
+	const organizationID = "42c3e46f-2477-44d7-a85b-d3b43f6b31fa"
+	policy := gatewayAuthPolicySpecTestObject(t, &oidcConfig{IssuerURL: "https://issuer.example.com", ClientID: "maas-client", TTL: 300})
+
+	for name, organization := range map[string]map[string]any{"without organization": nil, "with organization": {"org_id": organizationID}} {
+		t.Run(name, func(t *testing.T) {
+			identity := map[string]any{"iss": "https://issuer.example.com", "sub": "subject-1", "groups": nil}
+			maps.Copy(identity, organization)
+			authorizationJSON := gatewayAuthorizationJSON(t, map[string]any{
+				"request": map[string]any{
+					"path": "/llm/model-a/v1/chat/completions", "headers": map[string]any{"authorization": "Bearer header.payload.signature"},
+				},
+				"auth": map[string]any{"identity": identity},
+			})
+
+			groups, err := compileAuthorinoCEL(t, nestedStringRequired(t, policy,
+				"spec", "defaults", "rules", "response", "success", "filters", "identity", "json", "properties", "groups", "expression")).ResolveFor(authorizationJSON)
+			require.NoError(t, err)
+			assert.Empty(t, groups)
+
+			// Organization-scoped tokens carry no group header.
+			header, sent := resolveSuccessHeader(t, policy, "X-MaaS-Group-Token", authorizationJSON)
+			assert.Equal(t, organization == nil, sent)
+			if sent {
+				assert.Equal(t, `["system:authenticated"]`, header)
+			}
+
+			checked, err := authorinocel.NewPredicate(nestedWhenPredicateRequired(t, policy,
+				"spec", "defaults", "rules", "authorization", "oidc-groups-safe", "when"))
+			require.NoError(t, err)
+			met, err := checked.Matches(authorizationJSON)
+			require.NoError(t, err)
+			assert.Equal(t, organization != nil, met)
+		})
+	}
+}
+
+// resolveSuccessHeader returns the value Authorino sends upstream for a success header of the
+// policy. sent is false when the policy has no such header or its condition is not met.
+func resolveSuccessHeader(t *testing.T, policy *unstructured.Unstructured, name, authorizationJSON string) (value any, sent bool) {
+	t.Helper()
+	path := []string{"spec", "defaults", "rules", "response", "success", "headers", name}
+	if _, found, err := unstructured.NestedMap(policy.Object, path...); err != nil || !found {
+		require.NoError(t, err)
+		return nil, false
+	}
+	when, err := authorinocel.NewPredicate(nestedWhenPredicateRequired(t, policy, append(path, "when")...))
+	require.NoError(t, err)
+	met, err := when.Matches(authorizationJSON)
+	require.NoError(t, err)
+	if !met {
+		return nil, false
+	}
+	value, err = compileAuthorinoCEL(t, nestedStringRequired(t, policy, append(path, "plain", "expression")...)).ResolveFor(authorizationJSON)
+	require.NoError(t, err)
+	return value, true
+}
+
 func TestCELExpressions_SupportOIDC(t *testing.T) {
 	// Test that CEL expressions include OIDC identity fields
-	assert.Contains(t, celUserID, "auth.identity.preferred_username",
-		"celUserID should check for OIDC preferred_username")
-	assert.Contains(t, celUserID, "auth.identity.sub",
-		"celUserID should check for OIDC sub claim")
-	assert.Contains(t, celUserID, "auth.identity.user.username",
-		"celUserID should fall back to K8s user.username")
-
-	assert.Contains(t, celUsername, "auth.identity.preferred_username",
-		"celUsername should check for OIDC preferred_username")
-	assert.Contains(t, celUsername, "auth.identity.sub",
-		"celUsername should check for OIDC sub claim")
-	assert.Contains(t, celUsername, "auth.identity.user.username",
-		"celUsername should fall back to K8s user.username")
+	for name, expression := range map[string]string{
+		"celUserID":   celUserID(celTokenLoginName),
+		"celUsername": celUsername(celTokenLoginName),
+	} {
+		assert.Contains(t, expression, "auth.identity.preferred_username", "%s should check for OIDC preferred_username", name)
+		assert.Contains(t, expression, "auth.identity.sub", "%s should check for OIDC sub claim", name)
+		assert.Contains(t, expression, "auth.identity.user.username", "%s should fall back to K8s user.username", name)
+	}
+	for name, expression := range map[string]string{
+		"celUserID":   celUserID(celTokenSubject),
+		"celUsername": celUsername(celTokenSubject),
+	} {
+		assert.NotContains(t, expression, "preferred_username", "%s should ignore the login name", name)
+		assert.Contains(t, expression, "auth.identity.sub", "%s should use the OIDC sub claim", name)
+		assert.Contains(t, expression, "auth.identity.user.username", "%s should use K8s user.username", name)
+	}
 
 	assert.Contains(t, celGroups, "auth.identity.groups",
 		"celGroups should check for OIDC groups claim")
@@ -402,21 +720,23 @@ func TestCELExpressions_SupportOIDC(t *testing.T) {
 }
 
 func TestCELExpressions_UserIDVsUsername(t *testing.T) {
-	// Test that celUserID uses userId (UUID for cache keys)
-	assert.Contains(t, celUserID, "auth.metadata.apiKeyValidation.userId",
-		"celUserID should use userId for API key cache keys (UUID)")
+	for _, tokenUsername := range []string{celTokenLoginName, celTokenSubject} {
+		// Test that celUserID uses userId (UUID for cache keys)
+		assert.Contains(t, celUserID(tokenUsername), "auth.metadata.apiKeyValidation.userId",
+			"celUserID should use userId for API key cache keys (UUID)")
 
-	// Test that celUsername uses username (service account name for authz)
-	assert.Contains(t, celUsername, "auth.metadata.apiKeyValidation.username",
-		"celUsername should use username for API key authorization (service account name)")
+		// Test that celUsername uses username (service account name for authz)
+		assert.Contains(t, celUsername(tokenUsername), "auth.metadata.apiKeyValidation.username",
+			"celUsername should use username for API key authorization (service account name)")
 
-	// Verify celUserID does NOT use .username (it should use .userId)
-	assert.NotContains(t, celUserID, "apiKeyValidation.username",
-		"celUserID should NOT use username field")
+		// Verify celUserID does NOT use .username (it should use .userId)
+		assert.NotContains(t, celUserID(tokenUsername), "apiKeyValidation.username",
+			"celUserID should NOT use username field")
 
-	// Verify celUsername does NOT use .userId (it should use .username)
-	assert.NotContains(t, celUsername, "apiKeyValidation.userId",
-		"celUsername should NOT use userId field")
+		// Verify celUsername does NOT use .userId (it should use .username)
+		assert.NotContains(t, celUsername(tokenUsername), "apiKeyValidation.userId",
+			"celUsername should NOT use userId field")
+	}
 }
 
 func TestCELExpressions_OrderMatters(t *testing.T) {
@@ -424,8 +744,9 @@ func TestCELExpressions_OrderMatters(t *testing.T) {
 	// This is important because OIDC and K8s identity structures differ
 
 	// For username: should check preferred_username before user.username
-	preferredIdx := findSubstring(celUserID, "preferred_username")
-	userUsernameIdx := findSubstring(celUserID, "user.username")
+	userID := celUserID(celTokenLoginName)
+	preferredIdx := findSubstring(userID, "preferred_username")
+	userUsernameIdx := findSubstring(userID, "user.username")
 	assert.True(t, preferredIdx >= 0, "should check for preferred_username")
 	assert.True(t, userUsernameIdx >= 0, "should check for user.username")
 	assert.True(t, preferredIdx < userUsernameIdx,

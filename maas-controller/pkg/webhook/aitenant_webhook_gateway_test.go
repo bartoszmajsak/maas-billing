@@ -18,14 +18,22 @@ package webhook
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
+	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/controller/maas"
+	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
 
 func TestAITenantValidator_ValidateCreate_GatewayConflict(t *testing.T) {
@@ -424,6 +432,65 @@ func TestAITenantValidator_ValidateUpdate_GatewayConflict(t *testing.T) {
 				t.Fatalf("ValidateUpdate() error = %v, want error containing %q", err, tt.errContains)
 			}
 		})
+	}
+}
+
+// Two tenants from before this admission check can share a Gateway. It rejects every update of
+// them, also the annotation that keeps the login name of their OIDC users. That must neither
+// hold back the rest of the reconcile nor switch them to the subject.
+func TestAITenantValidator_DuplicateGatewayKeepsLoginName(t *testing.T) {
+	const (
+		aitenantNamespace = "ai-tenants"
+		gatewayNamespace  = "openshift-ingress"
+	)
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayapiv1.Install, maasv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatalf("failed to add scheme: %v", err)
+		}
+	}
+	tenant := func(name string) *maasv1alpha1.AITenant {
+		return &maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: aitenantNamespace, Finalizers: []string{"maas.opendatahub.io/aitenant-cleanup"}},
+			Spec:       maasv1alpha1.AITenantSpec{Gateway: &maasv1alpha1.AITenantGatewayRef{Name: "shared"}},
+		}
+	}
+	validator := &AITenantValidator{AITenantNamespace: aitenantNamespace, GatewayNamespace: gatewayNamespace}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&maasv1alpha1.AITenant{}).
+		WithObjects(tenant("team-a"), tenant("team-b"), &maasv1alpha1.MaasTenantConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "ai-tenant-team-a"},
+		}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if updated, ok := obj.(*maasv1alpha1.AITenant); ok {
+					if _, err := validator.ValidateUpdate(ctx, tenant(updated.Name), updated); err != nil {
+						return err
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	validator.Client = cl
+	r := &maas.AITenantReconciler{
+		Client: cl, APIReader: cl, Scheme: scheme, AITenantNamespace: aitenantNamespace, GatewayNamespace: gatewayNamespace,
+	}
+	key := client.ObjectKeyFromObject(tenant("team-a"))
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	if err == nil || !strings.Contains(err.Error(), "is already in use by AITenant") {
+		t.Fatalf("reconcile error = %v, want the rejection so that the pass is retried", err)
+	}
+	got := &maasv1alpha1.AITenant{}
+	if err := cl.Get(t.Context(), key, got); err != nil {
+		t.Fatalf("get AITenant: %v", err)
+	}
+	ready := apimeta.FindStatusCondition(got.Status.Conditions, maasv1alpha1.AITenantConditionReady)
+	if ready == nil || ready.Reason != "GatewayCheckFailed" {
+		t.Errorf("Ready = %+v, want the pass to go on up to the missing Gateway", ready)
+	}
+	if tenantreconcile.OIDCIdentityModeRecorded(got) {
+		t.Error("the identity mode is recorded without the annotation, which selects the subject")
 	}
 }
 

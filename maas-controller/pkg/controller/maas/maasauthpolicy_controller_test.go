@@ -1540,7 +1540,7 @@ func TestMaaSAuthPolicyReconciler_CacheKeyOrganizationIsolation(t *testing.T) {
 			"groups":             groups,
 		}}
 	}
-	expression := subscriptionGatewayCacheKeyExpression()
+	expression := subscriptionGatewayCacheKeyExpression(celTokenLoginName)
 	keyA := evaluateGatewayCELString(t, expression, makeAuth(organizationA, []any{"users"}))
 	keyB := evaluateGatewayCELString(t, expression, makeAuth(organizationB, []any{"users"}))
 	if keyA == keyB {
@@ -1564,7 +1564,7 @@ func TestSubscriptionCacheKeySeparatesOpaqueGroupsAndMatchingModes(t *testing.T)
 			}},
 		}
 	}
-	expression := subscriptionGatewayCacheKeyExpression()
+	expression := subscriptionGatewayCacheKeyExpression(celTokenLoginName)
 	// Same group count on both sides, so only the per-group length prefix keeps them apart.
 	for _, pair := range [][2][]any{
 		{{"a", "bc"}, {"ab", "c"}},
@@ -2058,7 +2058,7 @@ func TestBuildGatewayAuthPolicySpec_DenyClientIdentityHeaders(t *testing.T) {
 		"spec", "defaults", "rules", "authorization", "deny-client-identity-headers", "patternMatching", "patterns",
 	)
 
-	if err != nil || !found || len(patterns) != 10 {
+	if err != nil || !found || len(patterns) != 12 {
 		t.Fatalf("deny-client-identity-headers patterns missing: found=%v len=%d err=%v", found, len(patterns), err)
 	}
 
@@ -2080,6 +2080,8 @@ func TestBuildGatewayAuthPolicySpec_DenyClientIdentityHeaders(t *testing.T) {
 		`!("x-maas-group" in request.headers)`,
 		`!("x-maas-exact-groups" in request.headers)`,
 		`!("x-maas-keyname" in request.headers)`,
+		`!("x-maas-display-name" in request.headers)`,
+		`!("x-maas-issuer" in request.headers)`,
 		`!("x-maas-subscription-rate-limit-id" in request.headers)`,
 		`!("x-maas-organization-id" in request.headers)`,
 		`!("x-maas-cost-center" in request.headers)`,
@@ -3914,7 +3916,7 @@ func TestMaaSAuthPolicyReconciler_ReconcileErrorPreservedOnStatusFailure(t *test
 }
 
 func TestCacheKeyKeepsIdentityDiscriminatorsWithoutExactGroups(t *testing.T) {
-	cacheKeyExpression := subscriptionGatewayCacheKeyExpression()
+	cacheKeyExpression := subscriptionGatewayCacheKeyExpression(celTokenLoginName)
 
 	if !strings.Contains(cacheKeyExpression, `"api-key"`) {
 		t.Errorf("cache key missing identity-source discriminator (api-key): %s", cacheKeyExpression)
