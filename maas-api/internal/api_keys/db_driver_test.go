@@ -3,6 +3,7 @@ package api_keys //nolint:testpackage // Tests the unexported latestVersion and 
 import (
 	"errors"
 	"io/fs"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -83,6 +84,16 @@ func TestMigrateSchema_DirtyVersion(t *testing.T) {
 			assert.True(t, driver.IsDirty)
 		}
 	})
+}
+
+// The index is looked up by its name, so a wrong or repeated name would leave an index out without an error.
+func TestConcurrentMigrations_NamesMatchIndexes(t *testing.T) {
+	seen := map[string]bool{}
+	for _, m := range concurrentMigrations {
+		assert.True(t, strings.HasPrefix(m.sql, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+m.name+" ON "), m.sql)
+		assert.False(t, seen[m.name], "%s is used twice", m.name)
+		seen[m.name] = true
+	}
 }
 
 func TestLatestVersion(t *testing.T) {

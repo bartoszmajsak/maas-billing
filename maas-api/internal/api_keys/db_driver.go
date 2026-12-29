@@ -3,6 +3,7 @@ package api_keys
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,11 +31,22 @@ const (
 	// PostgreSQL stops an autovacuum that is in the way after deadlock_timeout, so the limit has to be longer.
 	migrationLockTimeoutSQL = "SELECT set_config('lock_timeout', greatest(3000, 2 * setting::int)::text, false) FROM pg_settings WHERE name = 'deadlock_timeout'"
 	noLockTimeoutSQL        = "SET lock_timeout = 0"
+
+	// concurrentMigrationsLockKey is the PostgreSQL advisory lock for concurrent migrations. Releases that share
+	// a database have to use the same key, so it can't change. The keys of golang-migrate have only 32 bits.
+	concurrentMigrationsLockKey int64 = 0x6d6161735f696478
+
+	concurrentMigrationsPollInterval = 500 * time.Millisecond
+	concurrentMigrationsMaxAttempts  = 5
 )
+
+// invalidIndexMaxWait limits how long a start waits for other sessions to replace an invalid index. The tests shorten it.
+var invalidIndexMaxWait = 30 * time.Second
 
 // concurrentMigration defines a migration that must run outside a transaction block.
 // This is because golang-migrate wraps each migration in a transaction, which prevents statements
 // like CREATE INDEX CONCURRENTLY. These run separately after the main migration runner.
+// Each one creates the index that it's named after.
 type concurrentMigration struct {
 	name string
 	sql  string
@@ -327,11 +339,180 @@ func ConcurrentMigrationNames() []string {
 // Apply schema migrations that cannot be run inside a transaction block and must be run concurrently.
 // If they can run inside a transaction block then the correct place is in the runMigrations function.
 func runConcurrentMigrations(ctx context.Context, db *sql.DB, log *logger.Logger) error {
+	// The advisory lock belongs to a session, so everything runs on one connection.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get a connection for concurrent migrations: %w", err)
+	}
+	// ErrBadConn closes the connection instead of returning it to the pool. The end of the session releases the
+	// lock, also after an error.
+	defer func() {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}()
+
+	// These limits can be set for the database or the role. A build that takes longer would fail at every start.
+	// PostgreSQL before 17 has no transaction_timeout. createIndex sets lock_timeout.
+	//
+	// With a valid index no statement of the start needs a writable database. A standby would pass, and then every
+	// key creation and revocation would fail. Pgpool-II sends a query for transaction_read_only to a standby, but not
+	// together with set_config.
+	var readOnly bool
+	err = conn.QueryRowContext(ctx, `
+		SELECT count(set_config(name, '0', false)), current_setting('transaction_read_only')::bool
+		FROM pg_settings WHERE name IN ('statement_timeout', 'transaction_timeout')`).Scan(new(int), &readOnly)
+	if err != nil {
+		return fmt.Errorf("failed to disable timeouts for concurrent migrations: %w", err)
+	}
+	if readOnly {
+		return errors.New("writable PostgreSQL is read-only, it is a standby or has default_transaction_read_only set")
+	}
+
 	for _, m := range concurrentMigrations {
-		log.Info("Applying concurrent migration", "name", m.name)
-		if _, err := db.ExecContext(ctx, m.sql); err != nil {
+		if err := runConcurrentMigration(ctx, conn, m, log); err != nil {
 			return fmt.Errorf("concurrent migration %q failed: %w", m.name, err)
 		}
 	}
 	return nil
+}
+
+// runConcurrentMigration creates the index of m, or replaces it when it's invalid.
+//
+// Only the session with the advisory lock does that, the others poll. They can't wait in pg_advisory_lock:
+// CREATE INDEX CONCURRENTLY waits for older statements to end, also for a blocked one, which is a deadlock.
+// Releases without the lock, such as 3.6.0, can still make it fail, so a failed attempt is repeated.
+//
+// An invalid index only makes searches by label slow. The start goes on when other sessions don't let it be replaced.
+func runConcurrentMigration(ctx context.Context, conn *sql.Conn, m concurrentMigration, log *logger.Logger) error {
+	locked, waiting, attempts := false, false, 0
+	var failure error
+	for deadline := time.Now().Add(invalidIndexMaxWait); ; {
+		// Before the lookup, because the previous owner of the lock may just have replaced the index.
+		if !locked {
+			if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", concurrentMigrationsLockKey).Scan(&locked); err != nil {
+				return fmt.Errorf("failed to get the lock: %w", err)
+			}
+		}
+		state, err := findIndex(ctx, conn, m.name)
+		if err != nil || state == indexValid {
+			return err
+		}
+		if state != indexMissing && (attempts == concurrentMigrationsMaxAttempts || time.Until(deadline) <= 0) {
+			if state == indexBuilding {
+				log.Info("Starting while another session creates the index", "name", m.name)
+				return nil
+			}
+			pids, err := openTransactions(ctx, conn, m.name)
+			if err != nil {
+				return err
+			}
+			log.Warn("Starting without a valid index, the next start tries again", "name", m.name, "openTransactionPIDs", pids)
+			return nil
+		}
+
+		switch {
+		case !locked || state == indexBuilding:
+			if !waiting {
+				log.Info("Waiting for another session that creates the index", "name", m.name)
+				waiting = true
+			}
+		case attempts == concurrentMigrationsMaxAttempts:
+			return errors.Join(fmt.Errorf("index is %s after %d attempts", state, attempts), failure)
+		default:
+			attempts++
+			log.Info("Applying concurrent migration", "name", m.name, "index", state, "attempt", attempts)
+			failure = createIndex(ctx, conn, m, state, deadline)
+			if failure == nil {
+				// The statement also succeeds when another session has created an invalid index.
+				continue
+			}
+			if conn.PingContext(ctx) != nil {
+				// The session has ended, and with it the lock.
+				return failure
+			}
+			log.Warn("Concurrent migration failed", "name", m.name, "attempt", attempts, "error", failure)
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(concurrentMigrationsPollInterval):
+		}
+	}
+}
+
+type indexState string
+
+const (
+	indexMissing  indexState = "missing"
+	indexInvalid  indexState = "invalid" // PostgreSQL updates the index on every write, but doesn't use it
+	indexBuilding indexState = "building"
+	indexValid    indexState = "valid"
+)
+
+// findIndex looks in the schema that the migrations create the tables in. The search_path can have others, with
+// the index of another installation.
+func findIndex(ctx context.Context, conn *sql.Conn, name string) (indexState, error) {
+	var state indexState
+	err := conn.QueryRowContext(ctx, `
+		SELECT CASE
+			WHEN indisvalid THEN 'valid'
+			WHEN EXISTS (SELECT 1 FROM pg_stat_progress_create_index WHERE index_relid = indexrelid) THEN 'building'
+			ELSE 'invalid'
+		END
+		FROM pg_index WHERE indexrelid = to_regclass(format('%I.%I', current_schema(), $1::text))`, name).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return indexMissing, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to look up the index: %w", err)
+	}
+	return state, nil
+}
+
+// openTransactions returns the sessions that can block the replacement of an index: they have used its table or keep
+// an old snapshot, for longer than a query of maas-api takes. pg_blocking_pids is empty once the wait has ended.
+func openTransactions(ctx context.Context, conn *sql.Conn, name string) (string, error) {
+	var pids string
+	err := conn.QueryRowContext(ctx, `
+		SELECT coalesce(string_agg(pid::text, ', ' ORDER BY pid), '')
+		FROM pg_stat_activity
+		WHERE datname = current_database() AND pid <> pg_backend_pid()
+			-- xact_start and backend_xmin are hidden for sessions of other roles
+			AND coalesce(xact_start < now() - interval '1 second', true)
+			AND (backend_xmin IS NOT NULL OR pid IN (
+				SELECT pid FROM pg_locks WHERE granted AND relation = (
+					SELECT indrelid FROM pg_index WHERE indexrelid = to_regclass(format('%I.%I', current_schema(), $1::text)))))`, name).Scan(&pids)
+	if err != nil {
+		return "", fmt.Errorf("failed to look up open transactions: %w", err)
+	}
+	return pids, nil
+}
+
+// createIndex creates the index of m, and drops it first when it's invalid. Both wait for open transactions.
+//
+// The deadline is for an invalid index only. A missing one is worth the wait, because a backup during the first start
+// would otherwise leave an invalid index until the next start. PostgreSQL limits each wait, but not the time to build.
+func createIndex(ctx context.Context, conn *sql.Conn, m concurrentMigration, state indexState, deadline time.Time) error {
+	limitWaits := func() error {
+		var lockTimeout time.Duration // 0 is no limit
+		if state == indexInvalid {
+			lockTimeout = max(time.Until(deadline), time.Millisecond)
+		}
+		_, err := conn.ExecContext(ctx, fmt.Sprintf("SET lock_timeout = %d", lockTimeout.Milliseconds()))
+		return err
+	}
+
+	if state == indexInvalid {
+		if err := limitWaits(); err != nil {
+			return fmt.Errorf("failed to set lock_timeout: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+m.name); err != nil {
+			return fmt.Errorf("failed to drop the invalid index: %w", err)
+		}
+	}
+	if err := limitWaits(); err != nil {
+		return fmt.Errorf("failed to set lock_timeout: %w", err)
+	}
+	_, err := conn.ExecContext(ctx, m.sql)
+	return err
 }
