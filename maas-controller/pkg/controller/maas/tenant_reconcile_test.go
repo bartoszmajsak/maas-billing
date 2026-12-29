@@ -3,9 +3,14 @@ package maas
 
 import (
 	"context"
+	"maps"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,6 +25,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -1278,4 +1284,90 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			g.Expect(degradedCond.Message).To(Equal(tt.wantMessage), "Degraded message mismatch")
 		})
 	}
+}
+
+// The operands of a tenant are owned by Config, so deleting the tenant deletes them by name.
+// The names come from the render here, so an operand added to the manifests has to be added
+// to cleanupTenantResources too.
+func TestTenantCleanup_RemovesEveryOperandOfTheTenant(t *testing.T) {
+	const tenantName = "team-red"
+	render := func(t *testing.T, overlay string, tenant *maasv1alpha1.MaasTenantConfig, tenantID string) map[string]client.Object {
+		t.Helper()
+		rendered, err := tenantreconcile.RenderKustomize(
+			filepath.Join("..", "..", "..", "..", "maas-api", "deploy", "overlays", overlay), "opendatahub")
+		require.NoError(t, err)
+		operands, err := tenantreconcile.PostRender(t.Context(), ctrl.Log, tenant, rendered, tenantreconcile.PlatformParams{
+			AppNamespace:                    "opendatahub",
+			ControllerNamespace:             "opendatahub-operator",
+			GatewayNamespace:                testTenantGatewayNamespace,
+			GatewayName:                     testTenantGatewayName,
+			SubscriptionNamespace:           tenant.Namespace,
+			TenantIdentifier:                tenantID,
+			PayloadProcessingAutoscaling:    true,
+			PayloadPreProcessingAutoscaling: true,
+		})
+		require.NoError(t, err)
+		byKey := map[string]client.Object{}
+		for i := range operands {
+			obj := &operands[i]
+			byKey[obj.GetKind()+" "+client.ObjectKeyFromObject(obj).String()] = obj
+		}
+		return byKey
+	}
+
+	for _, overlay := range []string{"odh", "xks"} {
+		t.Run(overlay, func(t *testing.T) {
+			// given the operands of two tenants
+			tenant := newAITenantManagedTenantConfig("ai-tenant-"+tenantName, tenantName)
+			operands := render(t, overlay, tenant, tenantName)
+			remaining := render(t, overlay, newAITenantManagedTenantConfig("ai-tenant-team-blue", "team-blue"), "team-blue")
+			objects := map[string]client.Object{}
+			maps.Copy(objects, operands)
+			maps.Copy(objects, remaining)
+			require.Greater(t, len(objects), len(remaining))
+
+			s := tenantTestScheme(t)
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(slices.Collect(maps.Values(objects))...).Build()
+			r := &TenantReconciler{Client: cl, Scheme: s, AppNamespace: "opendatahub", GatewayNamespace: testTenantGatewayNamespace}
+
+			// when one tenant is deleted
+			require.NoError(t, r.cleanupTenantResources(t.Context(), ctrl.Log, tenant))
+
+			// then only what the other tenant renders is left
+			var left []string
+			for key, obj := range objects {
+				live := &unstructured.Unstructured{}
+				live.SetGroupVersionKind(obj.GetObjectKind().GroupVersionKind())
+				err := cl.Get(t.Context(), client.ObjectKeyFromObject(obj), live)
+				require.NoError(t, client.IgnoreNotFound(err))
+				if err == nil {
+					left = append(left, key)
+				}
+			}
+			assert.ElementsMatch(t, slices.Collect(maps.Keys(remaining)), left)
+		})
+	}
+}
+
+func TestTenantCleanup_SkipsKindsThatAreNotInstalled(t *testing.T) {
+	g := NewWithT(t)
+	s := tenantTestScheme(t)
+	tenant := newAITenantManagedTenantConfig("ai-tenant-team-red", "team-red")
+	filter := tenantTestUnstructured(tenantreconcile.GVKEnvoyFilter, testTenantGatewayNamespace,
+		tenantreconcile.GatewayBodyBufferLimitEnvoyFilterName("team-red"))
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(filter).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if gvk := obj.GetObjectKind().GroupVersionKind(); gvk == tenantreconcile.GVKCertificate {
+					return &apimeta.NoKindMatchError{GroupKind: gvk.GroupKind(), SearchedVersions: []string{gvk.Version}}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &TenantReconciler{Client: cl, Scheme: s, AppNamespace: "opendatahub", GatewayNamespace: testTenantGatewayNamespace}
+
+	g.Expect(r.cleanupTenantResources(t.Context(), ctrl.Log, tenant)).To(Succeed())
+
+	g.Expect(apierrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(filter), filter))).To(BeTrue(),
+		"resources after the kind that isn't installed are still deleted")
 }

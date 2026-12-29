@@ -66,6 +66,7 @@ var _ = Describe("Tenant operands", func() {
 		},
 		Entry("from the OpenShift overlay", fixture.WithOverlay("odh")),
 		Entry("from the Kubernetes overlay", fixture.WithOverlay("xks")),
+		Entry("with an emptied egress policy", fixture.WithEmptiedEgressPolicy()),
 	)
 
 	It("applies a cleanup CronJob with a bounded name for a long AITenant identifier", func(ctx SpecContext) {
