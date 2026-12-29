@@ -98,6 +98,19 @@ test: test-groupname-sync test-ready-reasons-sync test-identity-mode-sync ## Run
 	@go tool cover -html=coverage.out -o coverage.html
 	@echo "Test coverage report generated: $(abspath coverage.html)"
 
+# The tests in these files need PostgreSQL. make test doesn't compile them.
+INTEGRATION_FILES = $(shell grep -rlE '^//go:build .*integration' --include='*_test.go' .)
+
+# A skipped test passes without testing anything, so the last line fails the target.
+.PHONY: test-postgres
+test-postgres: SHELL := /bin/bash
+test-postgres: ## Run the tests that need PostgreSQL (TEST_DATABASE_URL, the role needs CREATEDB)
+	go vet -tags=integration ./...
+	tests=$$(cat $(INTEGRATION_FILES) < /dev/null | sed -nE 's/^func ((Test|Fuzz)[A-Za-z0-9_]*)\(.*/\1/p' | paste -sd'|' -); \
+	set -o pipefail; \
+	go test -v -tags=integration -race -count=1 -shuffle=on -run "^($$tests)$$" $(sort $(dir $(INTEGRATION_FILES))) | tee test-postgres.log
+	! grep -e '--- SKIP' test-postgres.log
+
 ## Container image
 include container.mk
 

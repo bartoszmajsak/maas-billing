@@ -57,7 +57,7 @@ var interruptedMigrations = []struct {
 func TestPostgresMigrationRecovery_KilledProcess(t *testing.T) {
 	for _, tt := range interruptedMigrations {
 		t.Run(tt.name, func(t *testing.T) {
-			databaseURL := newTestDatabase(t)
+			databaseURL := NewTestDatabase(t)
 			db := openTestDatabase(t, databaseURL)
 			openGate := closeGate(t, db)
 
@@ -98,7 +98,7 @@ func TestMigrationProcess(t *testing.T) {
 func TestPostgresMigrationRecovery_EndedSession(t *testing.T) {
 	for _, tt := range interruptedMigrations {
 		t.Run(tt.name, func(t *testing.T) {
-			databaseURL := newTestDatabase(t)
+			databaseURL := NewTestDatabase(t)
 			db := openTestDatabase(t, databaseURL)
 			openGate := closeGate(t, db)
 
@@ -127,7 +127,7 @@ func TestPostgresMigrationRecovery_EndedSession(t *testing.T) {
 func TestPostgresMigrationRecovery_AppliedButNotRecorded(t *testing.T) {
 	for _, tt := range interruptedMigrations {
 		t.Run(tt.name, func(t *testing.T) {
-			databaseURL := newTestDatabase(t)
+			databaseURL := NewTestDatabase(t)
 			db := openTestDatabase(t, databaseURL)
 
 			// given
@@ -151,7 +151,7 @@ func TestPostgresMigrationRecovery_AppliedButNotRecorded(t *testing.T) {
 
 // The version is also dirty while another pod migrates. A reset at that moment would apply the file twice.
 func TestPostgresMigrationRecovery_RunningMigration(t *testing.T) {
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	openGate := closeGate(t, db)
 	files := fstest.MapFS{
@@ -200,7 +200,7 @@ func TestPostgresMigrationRecovery_CorrectedFile(t *testing.T) {
 	}
 
 	t.Run("original file failed", func(t *testing.T) {
-		databaseURL := newTestDatabase(t)
+		databaseURL := NewTestDatabase(t)
 		db := openTestDatabase(t, databaseURL)
 		require.NoError(t, <-startMigrations(t, databaseURL, previousRelease))
 		_, err := db.ExecContext(t.Context(), "INSERT INTO items VALUES (1)")
@@ -219,7 +219,7 @@ func TestPostgresMigrationRecovery_CorrectedFile(t *testing.T) {
 	})
 
 	t.Run("original file succeeded", func(t *testing.T) {
-		databaseURL := newTestDatabase(t)
+		databaseURL := NewTestDatabase(t)
 		db := openTestDatabase(t, databaseURL)
 		require.NoError(t, <-startMigrations(t, databaseURL, original))
 
@@ -244,7 +244,7 @@ func TestPostgresMigrationRecovery_FilesApplyTwice(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, names)
 
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	files := fstest.MapFS{}
 	for _, name := range names {
@@ -274,7 +274,7 @@ func TestPostgresMigrationRecovery_FilesApplyTwice(t *testing.T) {
 
 // Key lookups wait behind a migration that waits for a table lock, so it has to give up and leave a clean version.
 func TestPostgresMigrationRecovery_BlockedByOpenTransaction(t *testing.T) {
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	files := fstest.MapFS{"0001_create_items.up.sql": sqlFile(createItems)}
 	require.NoError(t, <-startMigrations(t, databaseURL, files))
@@ -301,7 +301,7 @@ func TestPostgresMigrationRecovery_BlockedByOpenTransaction(t *testing.T) {
 
 // The version must not stay dirty when another session, such as a backup, uses schema_migrations.
 func TestPostgresMigrationRecovery_BlockedReset(t *testing.T) {
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	files := fstest.MapFS{"0001_create_items.up.sql": sqlFile(createItems)}
 	require.NoError(t, <-startMigrations(t, databaseURL, files))
@@ -403,7 +403,7 @@ func markDirty(t *testing.T, db *sql.DB) {
 func requireMigrated(t *testing.T, db *sql.DB, files fs.FS, version int) {
 	t.Helper()
 
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	require.NoError(t, <-startMigrations(t, databaseURL, files))
 
 	require.Equal(t, schemaOf(t, openTestDatabase(t, databaseURL)), schemaOf(t, db))

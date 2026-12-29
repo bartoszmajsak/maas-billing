@@ -4,6 +4,9 @@ package api_keys
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -15,22 +18,70 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
 )
 
+// NewTestDatabase creates an empty database on the server of TEST_DATABASE_URL and returns its URL.
+func NewTestDatabase(t *testing.T) string {
+	t.Helper()
+
+	serverURL := os.Getenv("TEST_DATABASE_URL")
+	require.NotEmpty(t, serverURL, "TEST_DATABASE_URL has to name a PostgreSQL server")
+	server, err := sql.Open("pgx", serverURL)
+	require.NoError(t, err)
+	var superuser bool
+	require.NoError(t, server.QueryRowContext(t.Context(), "SELECT rolsuper FROM pg_roles WHERE rolname = current_user").Scan(&superuser))
+	require.False(t, superuser, "the user in TEST_DATABASE_URL must not be a superuser, or a migration that needs one passes")
+
+	name := fmt.Sprintf("maas_test_%d", time.Now().UnixNano())
+	_, err = server.ExecContext(t.Context(), "CREATE DATABASE "+name)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// golang-migrate doesn't return its connection to the pool, so closing the store leaves a session.
+		_, err := server.Exec("DROP DATABASE " + name + " WITH (FORCE)")
+		assert.NoError(t, err)
+		_ = server.Close()
+	})
+	databaseURL, err := url.Parse(serverURL)
+	require.NoError(t, err)
+	databaseURL.Path = "/" + name
+	// A dbname or database query parameter overrides the path, and the tests would then change the
+	// database of TEST_DATABASE_URL.
+	var connected string
+	row := openTestDatabase(t, databaseURL.String()).QueryRowContext(t.Context(), "SELECT current_database()")
+	require.NoError(t, row.Scan(&connected))
+	require.Equal(t, name, connected, "TEST_DATABASE_URL has to name its database in the path")
+	return databaseURL.String()
+}
+
 func testDatabaseURLs(t *testing.T) (writeURL, readURL string) {
 	t.Helper()
 
-	writeURL = os.Getenv("TEST_DATABASE_URL")
-	if writeURL == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
+	writeURL = NewTestDatabase(t)
 
 	// A separate TEST_READ_DATABASE_URL should point to a real replica. Using the
 	// writable URL still creates two independent database/sql pools, which is enough
 	// to exercise pool selection and fallback with the real PostgreSQL driver.
-	readURL = os.Getenv("TEST_READ_DATABASE_URL")
-	if readURL == "" {
-		readURL = writeURL
+	replicaURL := os.Getenv("TEST_READ_DATABASE_URL")
+	if replicaURL == "" {
+		return writeURL, writeURL
 	}
-	return writeURL, readURL
+	primary, err := url.Parse(writeURL)
+	require.NoError(t, err)
+	replica, err := url.Parse(replicaURL)
+	require.NoError(t, err)
+	replica.Path = primary.Path
+	waitForDatabase(t, replica.String())
+	return writeURL, replica.String()
+}
+
+// waitForDatabase waits until the replica has the new database.
+func waitForDatabase(t *testing.T, databaseURL string) {
+	t.Helper()
+
+	db, err := sql.Open("pgx", databaseURL)
+	require.NoError(t, err)
+	defer db.Close()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, db.PingContext(t.Context()))
+	}, 15*time.Second, 100*time.Millisecond)
 }
 
 func waitForReadReplication(t *testing.T, store *PostgresStore, keyHash string) {
@@ -75,10 +126,6 @@ func waitForReadReplication(t *testing.T, store *PostgresStore, keyHash string) 
 }
 
 func TestPostgresStoreFromURLs_APIKeyVerificationUsesReadPool(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
 	ctx := context.Background()
 	writeURL, readURL := testDatabaseURLs(t)
 	store, err := NewPostgresStoreFromURLs(ctx, logger.Development(), writeURL, readURL, "test-tenant")
@@ -106,10 +153,6 @@ func TestPostgresStoreFromURLs_APIKeyVerificationUsesReadPool(t *testing.T) {
 }
 
 func TestPostgresStoreFromURLs_APIKeyVerificationFallsBackToWritePool(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
 	ctx := context.Background()
 	writeURL, readURL := testDatabaseURLs(t)
 	store, err := NewPostgresStoreFromURLs(ctx, logger.Development(), writeURL, readURL, "test-tenant")
@@ -133,10 +176,6 @@ func TestPostgresStoreFromURLs_APIKeyVerificationFallsBackToWritePool(t *testing
 }
 
 func TestPostgresStoreFromURLs_UnreachableReadPoolFailsStartup(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

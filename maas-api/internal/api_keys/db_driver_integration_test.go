@@ -3,14 +3,11 @@
 package api_keys
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -35,7 +32,7 @@ const (
 
 func TestPostgresStore_StartsOnNewerSchema(t *testing.T) {
 	// given a database with a key, migrated further by another build
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	store, _ := startStore(t, databaseURL)
 	addTestKey(t, store, "existing")
@@ -67,7 +64,7 @@ func TestPostgresStore_StartsOnNewerSchema(t *testing.T) {
 
 func TestPostgresStore_KeepsIndexesOfNewerSchema(t *testing.T) {
 	// given a newer build that dropped an index this build creates outside of the migration files
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	store, _ := startStore(t, databaseURL)
 	require.NoError(t, store.Close())
@@ -87,7 +84,7 @@ func TestPostgresStore_KeepsIndexesOfNewerSchema(t *testing.T) {
 // Another build can migrate the database while this one waits for the migration lock, see migrateSchema.
 func TestPostgresStore_StartsWhenAnotherBuildMigratesDuringStart(t *testing.T) {
 	ctx := t.Context()
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	store, _ := startStore(t, databaseURL)
 	require.NoError(t, store.Close())
@@ -144,7 +141,7 @@ func TestPostgresStore_StartsWhenAnotherBuildMigratesDuringStart(t *testing.T) {
 // Up reports a missing file also for a version that is not newer, which still has to stop the start.
 func TestPostgresStore_VersionWithoutFileFailsStartup(t *testing.T) {
 	// given a version below the last migration of this build that has no file
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	store, _ := startStore(t, databaseURL)
 	require.NoError(t, store.Close())
@@ -161,7 +158,7 @@ func TestPostgresStore_VersionWithoutFileFailsStartup(t *testing.T) {
 
 func TestPostgresStore_DirtyNewerSchemaFailsStartup(t *testing.T) {
 	// given a migration of another build that failed
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	store, _ := startStore(t, databaseURL)
 	require.NoError(t, store.Close())
@@ -181,7 +178,7 @@ func TestPostgresStore_DirtyNewerSchemaFailsStartup(t *testing.T) {
 
 func TestPostgresStore_StartsOnSameSchema(t *testing.T) {
 	// given
-	databaseURL := newTestDatabase(t)
+	databaseURL := NewTestDatabase(t)
 	db := openTestDatabase(t, databaseURL)
 	first, _ := startStore(t, databaseURL)
 	addTestKey(t, first, "existing")
@@ -197,38 +194,6 @@ func TestPostgresStore_StartsOnSameSchema(t *testing.T) {
 	version, dirty := schemaVersion(t, db)
 	assert.Equal(t, buildVersion, version)
 	assert.False(t, dirty)
-}
-
-// newTestDatabase creates an empty database on the server of TEST_DATABASE_URL, because these tests
-// change the schema version that all other tests rely on. The user needs the CREATEDB privilege.
-func newTestDatabase(t *testing.T) string {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	serverURL, _ := testDatabaseURLs(t)
-	databaseURL, err := url.Parse(serverURL)
-	require.NoError(t, err)
-	server := openTestDatabase(t, serverURL)
-
-	name := "maas_api_test_" + strings.ToLower(rand.Text())
-	_, err = server.Exec("CREATE DATABASE " + name)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		// golang-migrate doesn't return its connection to the pool, so closing the store leaves a session.
-		_, err := server.Exec("DROP DATABASE " + name + " WITH (FORCE)")
-		assert.NoError(t, err)
-	})
-
-	databaseURL.Path = "/" + name
-	// A dbname or database query parameter overrides the path, and the tests would then migrate the
-	// database of TEST_DATABASE_URL.
-	var connected string
-	row := openTestDatabase(t, databaseURL.String()).QueryRowContext(t.Context(), "SELECT current_database()")
-	require.NoError(t, row.Scan(&connected))
-	require.Equal(t, name, connected, "TEST_DATABASE_URL has to name its database in the path")
-	return databaseURL.String()
 }
 
 func openTestDatabase(t *testing.T, databaseURL string) *sql.DB {

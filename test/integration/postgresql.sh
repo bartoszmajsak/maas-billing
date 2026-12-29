@@ -1,33 +1,35 @@
- #!/usr/bin/env bash
+#!/usr/bin/env bash
   set -euo pipefail
 
+  CONTAINER_ENGINE="${CONTAINER_ENGINE:-podman}"
   CONTAINER_NAME="maas-test"
-  DB_NAME="maas_test"
-  PG_USER="postgres"
-  PG_PASS="postgres"
-  PG_PORT="5432"
-  PG_IMAGE="postgres:15"
+  PG_PORT="${PG_PORT:-5432}"
+  PG_IMAGE="docker.io/library/postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
   MAX_RETRIES=30
 
   cleanup() {
+      if [ "$?" -ne 0 ]; then
+          "$CONTAINER_ENGINE" logs --tail 200 "$CONTAINER_NAME" || true
+      fi
       echo "Cleaning up..."
-      podman stop "$CONTAINER_NAME" 2>/dev/null || true
-      podman rm "$CONTAINER_NAME" 2>/dev/null || true
+      "$CONTAINER_ENGINE" stop "$CONTAINER_NAME" 2>/dev/null || true
+      "$CONTAINER_ENGINE" rm -v "$CONTAINER_NAME" 2>/dev/null || true
   }
   trap cleanup EXIT
 
   # Remove any leftover container from a prior run
-  podman rm -f "$CONTAINER_NAME" 2>/dev/null || true
+  "$CONTAINER_ENGINE" rm -f -v "$CONTAINER_NAME" 2>/dev/null || true
 
   echo "Starting PostgreSQL container..."
-  podman run --name "$CONTAINER_NAME" \
-      -e POSTGRES_PASSWORD="$PG_PASS" \
-      -p "${PG_PORT}:5432" \
+  "$CONTAINER_ENGINE" run --name "$CONTAINER_NAME" \
+      -e POSTGRES_PASSWORD="postgres" \
+      -p "127.0.0.1:${PG_PORT}:5432" \
       -d "$PG_IMAGE"
 
   echo "Waiting for PostgreSQL readiness..."
   for i in $(seq 1 "$MAX_RETRIES"); do
-      if podman exec "$CONTAINER_NAME" pg_isready -U "$PG_USER" -q 2>/dev/null; then
+      # The server that runs during the initialization of the image listens on the socket only.
+      if "$CONTAINER_ENGINE" exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null; then
           echo "PostgreSQL ready after ${i}s"
           break
       fi
@@ -38,10 +40,9 @@
       sleep 1
   done
 
-  echo "Creating test database..."
-  podman exec "$CONTAINER_NAME" psql -U "$PG_USER" -c "CREATE DATABASE ${DB_NAME};"
+  # The role of the image is a superuser. With it, a migration that needs one would pass.
+  "$CONTAINER_ENGINE" exec "$CONTAINER_NAME" psql -U postgres -c "CREATE ROLE maas LOGIN CREATEDB PASSWORD 'maas@test' IN ROLE pg_signal_backend"
 
   echo "Running integration tests..."
-  export TEST_DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@localhost:${PG_PORT}/${DB_NAME}?sslmode=disable"
-  cd "$(git rev-parse --show-toplevel)/maas-api"
-  go test -tags=integration -v -run "TestPostgres" ./internal/api_keys/
+  export TEST_DATABASE_URL="postgres://maas:maas%40test@127.0.0.1:${PG_PORT}/postgres?sslmode=disable"
+  make -C "$(git rev-parse --show-toplevel)/maas-api" test-postgres

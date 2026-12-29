@@ -115,14 +115,14 @@ Konflux builds multi-arch container images (x86_64, arm64, ppc64le, s390x) for b
 | Workflow | Trigger | Path filter | What it checks |
 |----------|---------|-------------|----------------|
 | PR Title Validation | Every PR | None | Semantic PR title format (`type: subject`) |
-| MaaS API | PR + push to `main` | `maas-api/**` (PR only) | golangci-lint, unit tests, image build |
+| MaaS API | PR | `maas-api/**`, `test/integration/postgresql.sh`, etc. | golangci-lint, unit tests, PostgreSQL tests |
 | Build | PR + push to `main` | `maas-controller/api/**`, `deployment/**`, etc. (PR only) | Kustomize manifest validation, CRD codegen verification |
 | Docs | PR + push to `main` | `docs/**`, `**/*.md` | Link validation, mkdocs build, GitHub Pages deploy |
 
 - **PR title:** Must follow semantic format (`type: subject`, subject not starting with a capital). Use `draft`/`wip` label to bypass.
 - **Kustomize:** Manifests under `deployment/` are validated with `scripts/ci/validate-manifests.sh` (kustomize build).
 - **MaaS Controller codegen:** CI verifies that generated deepcopy code (`maas-controller/api/maas/v1alpha1/zz_generated.deepcopy.go`), CRD manifests (`deployment/base/maas-controller/crd/bases/`), and RBAC manifests (`deployment/base/maas-controller/rbac/clusterrole.yaml`) are in sync with the source. If you change any file under `maas-controller/api/` or modify `//+kubebuilder:rbac:` markers in `maas-controller/` Go source files (for example `cmd/manager/main.go` or `pkg/**`), run `make -C maas-controller generate manifests` and commit the results before pushing. The check fails when uncommitted generated changes are detected.
-- **MaaS API (on `maas-api/**` changes):** Lint (golangci-lint), tests (`make test`), and image build.
+- **MaaS API (on `maas-api/**` changes):** Lint (golangci-lint), tests (`make test`), and PostgreSQL tests (`make test-postgres`).
 
 **Workflows requiring owner approval:** Some CI workflows (e.g. those that run on infrastructure or deploy) require approval from an [OWNERS](OWNERS) approver before they can run. If your PR’s workflows are blocked, ping an owner in the PR to request approval. Before asking, validate that the workflow would succeed by running the same steps locally where possible (for example, the Prow-style E2E script below).
 
@@ -130,7 +130,7 @@ Konflux builds multi-arch container images (x86_64, arm64, ppc64le, s390x) for b
 
 - Kustomize: `./scripts/ci/validate-manifests.sh` (from repo root; requires kustomize 5.7.x).
 - MaaS Controller codegen: from the repo root, run `make -C maas-controller verify-codegen` (automatically installs the correct `controller-gen` version to `bin/controller-gen`).
-- MaaS API: from `maas-api/`, run `make lint` and `make test`.
+- MaaS API: from `maas-api/`, run `make lint` and `make test`. For changes of the database schema or the API key store, also run `./test/integration/postgresql.sh` from the repo root.
 - Full E2E (Prow-style): `./test/e2e/scripts/prow_run_smoke_test.sh` (from repo root; requires OpenShift cluster and cluster-admin).
 
 ## Testing

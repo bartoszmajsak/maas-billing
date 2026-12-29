@@ -4,8 +4,8 @@ package api_keys_test
 
 import (
 	"context"
-	"database/sql"
-	"os"
+	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,19 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/api_keys"
-	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
 )
 
 // TestPostgresStore_LabelsRoundTrip tests storing and retrieving labels.
 func TestPostgresStore_LabelsRoundTrip(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := context.Background()
 	store := setupTestPostgresStore(t)
 	defer store.Close()
@@ -51,14 +42,6 @@ func TestPostgresStore_LabelsRoundTrip(t *testing.T) {
 
 // TestPostgresStore_SearchByLabels tests JSONB containment queries.
 func TestPostgresStore_SearchByLabels(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := context.Background()
 	store := setupTestPostgresStore(t)
 	defer store.Close()
@@ -98,14 +81,6 @@ func TestPostgresStore_SearchByLabels(t *testing.T) {
 
 // TestPostgresStore_KeyOrigin tests storing the origin of a key and filtering by it.
 func TestPostgresStore_KeyOrigin(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := t.Context()
 	store := setupTestPostgresStore(t)
 	defer store.Close()
@@ -140,14 +115,6 @@ func TestPostgresStore_KeyOrigin(t *testing.T) {
 // TestPostgresStore_Owner checks the query form of Owner.Owns in a search and in a bulk
 // revoke, with owners that share a user name.
 func TestPostgresStore_Owner(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := t.Context()
 	store := setupTestPostgresStore(t)
 	defer store.Close()
@@ -217,14 +184,6 @@ func TestPostgresStore_Owner(t *testing.T) {
 
 // TestPostgresStore_BackwardCompatibility_NullLabels tests NULL handling.
 func TestPostgresStore_BackwardCompatibility_NullLabels(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := context.Background()
 	store := setupTestPostgresStore(t)
 	defer store.Close()
@@ -244,16 +203,9 @@ func TestPostgresStore_BackwardCompatibility_NullLabels(t *testing.T) {
 }
 
 func TestAddKeyAndGetByHashStorePlainGroups(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := context.Background()
 	tenant := "plain-groups-" + uuid.NewString()
-	store := setupTestPostgresStoreForTenant(t, tenant)
+	store := openStore(t, api_keys.NewTestDatabase(t), tenant)
 	defer store.Close()
 
 	userGroups := []string{"team-a", uuid.NewString() + "/admins"}
@@ -270,16 +222,10 @@ func TestAddKeyAndGetByHashStorePlainGroups(t *testing.T) {
 // TestPostgresStore_LifecycleInvalidation verifies that lifecycle cleanup
 // soft-deletes keys, prevents validation, and preserves subscription scope.
 func TestPostgresStore_LifecycleInvalidation(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	ctx := context.Background()
 	tenant := "test-tenant-" + uuid.NewString()
-	store := setupTestPostgresStoreForTenant(t, tenant)
+	dbURL := api_keys.NewTestDatabase(t)
+	store := openStore(t, dbURL, tenant)
 	defer store.Close()
 
 	keyIDs := []string{uuid.New().String(), uuid.New().String(), uuid.New().String()}
@@ -348,10 +294,7 @@ func TestPostgresStore_LifecycleInvalidation(t *testing.T) {
 
 	// Move one soft-deleted row beyond retention and verify physical cleanup is
 	// still restricted to this store's tenant.
-	db, err := sql.Open("pgx", os.Getenv("TEST_DATABASE_URL"))
-	require.NoError(t, err)
-	defer db.Close()
-	_, err = db.ExecContext(ctx, "UPDATE api_keys SET deleted_at = NOW() - INTERVAL '91 days' WHERE id = $1", keyIDs[0])
+	_, err = openDB(t, dbURL).ExecContext(ctx, "UPDATE api_keys SET deleted_at = NOW() - INTERVAL '91 days' WHERE id = $1", keyIDs[0])
 	require.NoError(t, err)
 	deleted, err := store.DeleteSoftDeleted(ctx, 90*24*time.Hour)
 	require.NoError(t, err)
@@ -361,23 +304,13 @@ func TestPostgresStore_LifecycleInvalidation(t *testing.T) {
 // TestPostgresStore_ConcurrentIndexesCreated verifies that all indexes registered
 // in concurrentMigrations are created during store initialization.
 func TestPostgresStore_ConcurrentIndexesCreated(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test in short mode")
-	}
-
-	if os.Getenv("TEST_DATABASE_URL") == "" {
-		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
-	}
-
 	// Ensure migrations have run by initializing the store.
-	store := setupTestPostgresStore(t)
-	defer store.Close()
+	dbURL := api_keys.NewTestDatabase(t)
+	openStore(t, dbURL, "test-tenant")
 
 	// Use a separate connection to query pg_indexes directly,
 	// avoiding the need to expose *sql.DB on PostgresStore.
-	db, err := sql.Open("pgx", os.Getenv("TEST_DATABASE_URL"))
-	require.NoError(t, err)
-	defer db.Close()
+	db := openDB(t, dbURL)
 
 	// The db_driver.go file contains a list of concurrent migrations that are applied to the database.
 	// This test verifies that all of these indexes are created in the database.
@@ -395,25 +328,502 @@ func TestPostgresStore_ConcurrentIndexesCreated(t *testing.T) {
 	}
 }
 
-// setupTestPostgresStore creates a PostgreSQL store for testing.
-// Requires TEST_DATABASE_URL environment variable (e.g., "postgres://user:pass@localhost:5432/testdb").
+// setupTestPostgresStore creates a store on an empty database of its own.
 func setupTestPostgresStore(t *testing.T) *api_keys.PostgresStore {
-	return setupTestPostgresStoreForTenant(t, "test-tenant")
+	t.Helper()
+	return openStore(t, api_keys.NewTestDatabase(t), "test-tenant")
 }
 
-func setupTestPostgresStoreForTenant(t *testing.T, tenant string) *api_keys.PostgresStore {
+// newSeededDatabase creates a database in which two tenants have the same keys, one for each state that the
+// queries tell apart. The keys of both tenants have the same names and hashes, the ID is "<tenant>/<name>".
+func newSeededDatabase(t *testing.T) string {
 	t.Helper()
+	dbURL := api_keys.NewTestDatabase(t)
+	openStore(t, dbURL, "tenant-a")
+	_, err := openDB(t, dbURL).ExecContext(t.Context(), `
+		INSERT INTO api_keys (name, user_groups, key_hash, tenant, username, issuer, subscription, status, ephemeral, expires_at, deleted_at, id)
+		SELECT name, '{group1}', name, tenant, username, issuer, subscription, status, ephemeral, NOW() + expires_in, NOW() - deleted_ago, tenant || '/' || name
+		FROM unnest(ARRAY['tenant-a', 'tenant-b']) AS tenant, (VALUES
+			('active',               'alice', '',                           'sub-1', 'active',  FALSE, NULL::interval, NULL::interval),
+			('of-subject',           'alice', 'https://issuer.example.com', 'sub-1', 'active',  FALSE, NULL,           NULL),
+			('of-bob',               'bob',   '',                           'sub-1', 'active',  FALSE, NULL,           NULL),
+			('in-sub-2',             'alice', '',                           'sub-2', 'active',  FALSE, NULL,           NULL),
+			('expiring',             'alice', '',                           'sub-1', 'active',  FALSE, '1 hour',       NULL),
+			('expired-not-noticed',  'alice', '',                           'sub-1', 'active',  FALSE, '-1 hour',      NULL),
+			('expired',              'alice', '',                           'sub-1', 'expired', FALSE, '-1 hour',      NULL),
+			('revoked',              'alice', '',                           'sub-1', 'revoked', FALSE, NULL,           NULL),
+			('deleted-1d',           'alice', '',                           'sub-2', 'revoked', FALSE, NULL,           '1 day'),
+			('deleted-91d',          'alice', '',                           'sub-1', 'revoked', FALSE, NULL,           '91 days'),
+			('ephemeral',            'alice', '',                           'sub-1', 'active',  TRUE,  '1 hour',       NULL),
+			('ephemeral-expired-5m', 'alice', '',                           'sub-1', 'active',  TRUE,  '-5 minutes',   NULL),
+			('ephemeral-expired-1h', 'alice', '',                           'sub-1', 'active',  TRUE,  '-1 hour',      NULL),
+			('ephemeral-deleted-1d', 'alice', '',                           'sub-1', 'revoked', TRUE,  '-1 hour',      '1 day')
+		) AS keys (name, username, issuer, subscription, status, ephemeral, expires_in, deleted_ago)`)
+	require.NoError(t, err)
+	return dbURL
+}
 
-	dbURL := os.Getenv("TEST_DATABASE_URL")
-	if dbURL == "" {
-		t.Fatal("TEST_DATABASE_URL environment variable not set")
+// keyStates returns the stored status of every key by its ID, with "deleted" and "used" when these times are set.
+func keyStates(t *testing.T, dbURL string) map[string]string {
+	t.Helper()
+	rows, err := openDB(t, dbURL).QueryContext(t.Context(), `
+		SELECT id, concat_ws(' ', status, CASE WHEN deleted_at IS NOT NULL THEN 'deleted' END, CASE WHEN last_used_at IS NOT NULL THEN 'used' END)
+		FROM api_keys`)
+	require.NoError(t, err)
+	defer rows.Close()
+	states := map[string]string{}
+	for rows.Next() {
+		var id, state string
+		require.NoError(t, rows.Scan(&id, &state))
+		states[id] = state
+	}
+	require.NoError(t, rows.Err())
+	return states
+}
+
+// withChanges returns the states with the changed keys of tenant-a. An empty state removes the key.
+func withChanges(t *testing.T, states, changes map[string]string) map[string]string {
+	t.Helper()
+	states = maps.Clone(states)
+	for name, state := range changes {
+		id := "tenant-a/" + name
+		require.Contains(t, states, id)
+		states[id] = state
+		if state == "" {
+			delete(states, id)
+		}
+	}
+	return states
+}
+
+func keyNames(keys []api_keys.ApiKey) []string {
+	names := make([]string, 0, len(keys))
+	for _, key := range keys {
+		names = append(names, key.Name)
+	}
+	return names
+}
+
+func TestPostgresStore_GetByHash(t *testing.T) {
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		t.Run(tenant, func(t *testing.T) {
+			dbURL := newSeededDatabase(t)
+			store := openStore(t, dbURL, tenant)
+
+			for _, hash := range []string{"active", "of-subject", "of-bob", "in-sub-2", "expiring", "ephemeral"} {
+				key, err := store.GetByHash(t.Context(), hash)
+				require.NoError(t, err, hash)
+				assert.Equal(t, tenant+"/"+hash, key.ID)
+				assert.Equal(t, api_keys.StatusActive, key.Status)
+			}
+			for _, hash := range []string{"expired-not-noticed", "expired", "revoked", "ephemeral-expired-5m", "ephemeral-expired-1h"} {
+				_, err := store.GetByHash(t.Context(), hash)
+				require.ErrorIs(t, err, api_keys.ErrInvalidKey, hash)
+			}
+			for _, hash := range []string{"deleted-1d", "deleted-91d", "ephemeral-deleted-1d", "unknown"} {
+				_, err := store.GetByHash(t.Context(), hash)
+				require.ErrorIs(t, err, api_keys.ErrKeyNotFound, hash)
+			}
+		})
+	}
+}
+
+// TestPostgresStore_GetByHashRecordsExpiry checks that the lookup of an expired key stores its new status.
+func TestPostgresStore_GetByHashRecordsExpiry(t *testing.T) {
+	dbURL := newSeededDatabase(t)
+	store := openStore(t, dbURL, "tenant-a")
+	before := keyStates(t, dbURL)
+
+	_, err := store.GetByHash(t.Context(), "expired-not-noticed")
+
+	require.ErrorIs(t, err, api_keys.ErrInvalidKey)
+	assert.Equal(t, withChanges(t, before, map[string]string{"expired-not-noticed": "expired"}), keyStates(t, dbURL))
+}
+
+func TestPostgresStore_GetReturnsEffectiveStatus(t *testing.T) {
+	store := openStore(t, newSeededDatabase(t), "tenant-a")
+
+	for name, want := range map[string]api_keys.Status{
+		"active":               api_keys.StatusActive,
+		"expiring":             api_keys.StatusActive,
+		"expired-not-noticed":  api_keys.StatusExpired,
+		"expired":              api_keys.StatusExpired,
+		"revoked":              api_keys.StatusRevoked,
+		"deleted-1d":           api_keys.StatusRevoked,
+		"ephemeral-expired-5m": api_keys.StatusExpired,
+	} {
+		key, err := store.Get(t.Context(), "tenant-a/"+name)
+		require.NoError(t, err, name)
+		assert.Equal(t, want, key.Status, name)
+	}
+}
+
+func TestPostgresStore_SearchFilters(t *testing.T) {
+	store := openStore(t, newSeededDatabase(t), "tenant-a")
+	includeEphemeral, subscription := true, "sub-2"
+
+	for name, tc := range map[string]struct {
+		username string
+		filters  api_keys.SearchFilters
+		want     []string
+	}{
+		"no filter": {want: []string{"active", "of-subject", "of-bob", "in-sub-2", "expiring", "expired-not-noticed", "expired", "revoked"}},
+		"user name": {username: "bob", want: []string{"of-bob"}},
+		"active": {
+			filters: api_keys.SearchFilters{Status: []string{"active"}},
+			want:    []string{"active", "of-subject", "of-bob", "in-sub-2", "expiring"},
+		},
+		"expired or revoked": {
+			filters: api_keys.SearchFilters{Status: []string{"expired", "revoked"}},
+			want:    []string{"expired-not-noticed", "expired", "revoked"},
+		},
+		"with ephemeral keys": {
+			filters: api_keys.SearchFilters{IncludeEphemeral: &includeEphemeral, Status: []string{"active", "expired"}, SubscriptionNames: []string{"sub-1"}},
+			want: []string{
+				"active", "of-subject", "of-bob", "expiring", "expired-not-noticed", "expired",
+				"ephemeral", "ephemeral-expired-5m", "ephemeral-expired-1h",
+			},
+		},
+		"subscription":  {filters: api_keys.SearchFilters{Subscription: &subscription}, want: []string{"in-sub-2"}},
+		"subscriptions": {username: "bob", filters: api_keys.SearchFilters{SubscriptionNames: []string{"sub-1", "sub-2"}}, want: []string{"of-bob"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := store.Search(t.Context(), tc.username, "tenant-a", &tc.filters, &api_keys.SortParams{}, &api_keys.PaginationParams{Limit: 100})
+
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.want, keyNames(result.Keys))
+			for _, key := range result.Keys {
+				assert.Equal(t, "tenant-a/"+key.Name, key.ID)
+				if len(tc.filters.Status) > 0 {
+					assert.Contains(t, tc.filters.Status, key.Status.String(), key.Name)
+				}
+			}
+		})
+	}
+}
+
+// TestPostgresStore_BulkRevoke checks that a dry run counts the keys that the revocation changes, and that no other key changes.
+func TestPostgresStore_BulkRevoke(t *testing.T) {
+	ctx := t.Context()
+	for name, tc := range map[string]struct {
+		revoke func(store *api_keys.PostgresStore, dryRun bool) (int, error)
+		want   []string
+	}{
+		"user name": {
+			revoke: func(store *api_keys.PostgresStore, dryRun bool) (int, error) {
+				return store.BulkRevoke(ctx, "alice", "", "tenant-a", dryRun)
+			},
+			want: []string{"active", "of-subject", "in-sub-2", "expiring", "ephemeral"},
+		},
+		"subscription": {
+			revoke: func(store *api_keys.PostgresStore, dryRun bool) (int, error) {
+				return store.BulkRevoke(ctx, "", "sub-1", "tenant-a", dryRun)
+			},
+			want: []string{"active", "of-subject", "of-bob", "expiring", "ephemeral"},
+		},
+		"user name and subscription": {
+			revoke: func(store *api_keys.PostgresStore, dryRun bool) (int, error) {
+				return store.BulkRevoke(ctx, "alice", "sub-2", "tenant-a", dryRun)
+			},
+			want: []string{"in-sub-2"},
+		},
+		"owner with a login name": {
+			revoke: func(store *api_keys.PostgresStore, dryRun bool) (int, error) {
+				return store.BulkRevokeOwned(ctx, api_keys.Owner{Username: "alice"}, "tenant-a", dryRun)
+			},
+			want: []string{"active", "in-sub-2", "expiring", "ephemeral"},
+		},
+		"owner with an issuer": {
+			revoke: func(store *api_keys.PostgresStore, dryRun bool) (int, error) {
+				return store.BulkRevokeOwned(ctx, api_keys.Owner{Username: "alice", Issuer: "https://issuer.example.com"}, "tenant-a", dryRun)
+			},
+			want: []string{"of-subject"},
+		},
+		"user name in several subscriptions": {
+			revoke: func(store *api_keys.PostgresStore, dryRun bool) (int, error) {
+				return store.BulkRevokeBySubscriptions(ctx, "alice", []string{"sub-1", "sub-3"}, "tenant-a", dryRun)
+			},
+			want: []string{"active", "of-subject", "expiring", "ephemeral"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dbURL := newSeededDatabase(t)
+			store := openStore(t, dbURL, "tenant-a")
+			before := keyStates(t, dbURL)
+			revoked := map[string]string{}
+			for _, key := range tc.want {
+				revoked[key] = "revoked"
+			}
+
+			count, err := tc.revoke(store, true)
+			require.NoError(t, err)
+			assert.Equal(t, len(tc.want), count)
+			assert.Equal(t, before, keyStates(t, dbURL), "a dry run changes no key")
+
+			count, err = tc.revoke(store, false)
+			require.NoError(t, err)
+			assert.Equal(t, len(tc.want), count)
+			assert.Equal(t, withChanges(t, before, revoked), keyStates(t, dbURL))
+		})
+	}
+}
+
+// TestPostgresStore_KeyLifecycle compares all keys of both tenants after each query that changes or removes keys.
+func TestPostgresStore_KeyLifecycle(t *testing.T) {
+	ctx := t.Context()
+	for name, tc := range map[string]struct {
+		run  func(store *api_keys.PostgresStore) (int, error)
+		want map[string]string
+	}{
+		"Revoke": {
+			run:  func(store *api_keys.PostgresStore) (int, error) { return 1, store.Revoke(ctx, "tenant-a/active") },
+			want: map[string]string{"active": "revoked"},
+		},
+		"UpdateLastUsed": {
+			run: func(store *api_keys.PostgresStore) (int, error) {
+				return 1, store.UpdateLastUsed(ctx, "tenant-a/active")
+			},
+			want: map[string]string{"active": "active used"},
+		},
+		"InvalidateTenant": {
+			run: func(store *api_keys.PostgresStore) (int, error) { return store.InvalidateTenant(ctx, "tenant-a") },
+			want: map[string]string{
+				"active": "revoked deleted", "of-subject": "revoked deleted", "of-bob": "revoked deleted", "in-sub-2": "revoked deleted",
+				"expiring": "revoked deleted", "expired-not-noticed": "revoked deleted", "expired": "expired deleted", "revoked": "revoked deleted",
+				"ephemeral": "revoked deleted", "ephemeral-expired-5m": "revoked deleted", "ephemeral-expired-1h": "revoked deleted",
+			},
+		},
+		"InvalidateSubscription": {
+			run: func(store *api_keys.PostgresStore) (int, error) {
+				return store.InvalidateSubscription(ctx, "tenant-a", "sub-1")
+			},
+			want: map[string]string{
+				"active": "revoked deleted", "of-subject": "revoked deleted", "of-bob": "revoked deleted",
+				"expiring": "revoked deleted", "expired-not-noticed": "revoked deleted", "expired": "expired deleted", "revoked": "revoked deleted",
+				"ephemeral": "revoked deleted", "ephemeral-expired-5m": "revoked deleted", "ephemeral-expired-1h": "revoked deleted",
+			},
+		},
+		"DeleteExpiredEphemeral": {
+			run: func(store *api_keys.PostgresStore) (int, error) {
+				count, err := store.DeleteExpiredEphemeral(ctx)
+				return int(count), err
+			},
+			want: map[string]string{"ephemeral-expired-1h": ""},
+		},
+		"DeleteSoftDeleted": {
+			run: func(store *api_keys.PostgresStore) (int, error) {
+				count, err := store.DeleteSoftDeleted(ctx, 90*24*time.Hour)
+				return int(count), err
+			},
+			want: map[string]string{"deleted-91d": ""},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dbURL := newSeededDatabase(t)
+			store := openStore(t, dbURL, "tenant-a")
+			before := keyStates(t, dbURL)
+
+			count, err := tc.run(store)
+
+			require.NoError(t, err)
+			assert.Equal(t, len(tc.want), count)
+			assert.Equal(t, withChanges(t, before, tc.want), keyStates(t, dbURL))
+		})
+	}
+}
+
+func TestPostgresStore_RevokeRejectsInactiveKeys(t *testing.T) {
+	dbURL := newSeededDatabase(t)
+	store := openStore(t, dbURL, "tenant-a")
+	before := keyStates(t, dbURL)
+
+	for _, name := range []string{"expired", "revoked", "deleted-1d", "unknown"} {
+		require.ErrorIs(t, store.Revoke(t.Context(), "tenant-a/"+name), api_keys.ErrKeyNotFound, name)
 	}
 
-	testLogger := logger.Development()
-	store, err := api_keys.NewPostgresStoreFromURL(context.Background(), testLogger, dbURL, tenant)
-	if err != nil {
-		t.Fatalf("Failed to create PostgreSQL store: %v", err)
+	assert.Equal(t, before, keyStates(t, dbURL))
+}
+
+func TestPostgresStore_RejectsOtherTenant(t *testing.T) {
+	ctx := t.Context()
+	dbURL := newSeededDatabase(t)
+	store := openStore(t, dbURL, "tenant-a")
+	before := keyStates(t, dbURL)
+
+	for name, tc := range map[string]struct {
+		run  func() (int, error)
+		want error
+	}{
+		"BulkRevoke": {func() (int, error) { return store.BulkRevoke(ctx, "alice", "", "tenant-b", false) }, api_keys.ErrTenantMismatch},
+		"BulkRevokeOwned": {func() (int, error) {
+			return store.BulkRevokeOwned(ctx, api_keys.Owner{Username: "alice"}, "tenant-b", false)
+		}, api_keys.ErrTenantMismatch},
+		"BulkRevokeBySubscriptions": {
+			func() (int, error) {
+				return store.BulkRevokeBySubscriptions(ctx, "alice", []string{"sub-1"}, "tenant-b", false)
+			}, api_keys.ErrTenantMismatch,
+		},
+		"InvalidateTenant":       {func() (int, error) { return store.InvalidateTenant(ctx, "tenant-b") }, api_keys.ErrTenantMismatch},
+		"InvalidateSubscription": {func() (int, error) { return store.InvalidateSubscription(ctx, "tenant-b", "sub-1") }, api_keys.ErrTenantMismatch},
+		"Revoke":                 {func() (int, error) { return 0, store.Revoke(ctx, "tenant-b/active") }, api_keys.ErrKeyNotFound},
+		"UpdateLastUsed":         {func() (int, error) { return 0, store.UpdateLastUsed(ctx, "tenant-b/active") }, nil},
+		"Get": {func() (int, error) {
+			_, err := store.Get(ctx, "tenant-b/active")
+			return 0, err
+		}, api_keys.ErrKeyNotFound},
+	} {
+		count, err := tc.run()
+		require.ErrorIs(t, err, tc.want, name)
+		assert.Zero(t, count, name)
+	}
+	err := store.AddKey(ctx, "alice", "new", "new", "new", "", nil, "sub-1", "tenant-b", nil, false, nil, api_keys.KeyOrigin{})
+	require.ErrorContains(t, err, "tenant mismatch")
+
+	assert.Equal(t, before, keyStates(t, dbURL))
+}
+
+func TestPostgresStore_HashIsUniquePerTenant(t *testing.T) {
+	dbURL := api_keys.NewTestDatabase(t)
+	addKey := func(tenant, id string) error {
+		return openStore(t, dbURL, tenant).AddKey(t.Context(), "alice", id, "same-hash", "key", "", nil, "sub-1", tenant, nil, false, nil, api_keys.KeyOrigin{})
 	}
 
-	return store
+	require.NoError(t, addKey("tenant-a", "first"))
+	require.NoError(t, addKey("tenant-b", "second"))
+	require.Error(t, addKey("tenant-a", "third"))
+}
+
+// TestPostgresStore_StoredFields checks that each query returns the values that AddKey and UpdateLastUsed stored.
+func TestPostgresStore_StoredFields(t *testing.T) {
+	ctx := t.Context()
+	store := setupTestPostgresStore(t)
+	expiresAt := time.Now().Add(time.Hour)
+	require.NoError(t, store.AddKey(ctx, "alice", "key-id", "key-hash", "key-name", "key-description", []string{"group1", "group2"}, "sub-1", "test-tenant",
+		&expiresAt, false, map[string]string{"env": "prod"}, api_keys.KeyOrigin{DisplayName: "Alice", Issuer: "https://issuer.example.com"}))
+	require.NoError(t, store.UpdateLastUsed(ctx, "key-id"))
+
+	got, err := store.Get(ctx, "key-id")
+	require.NoError(t, err)
+	for _, value := range []string{got.CreationDate, got.LastUsedAt} {
+		parsed, err := time.Parse(time.RFC3339, value)
+		require.NoError(t, err)
+		assert.WithinDuration(t, time.Now(), parsed, time.Minute)
+	}
+	stored := api_keys.ApiKey{
+		ID: "key-id", Name: "key-name", Description: "key-description", Username: "alice", DisplayName: "Alice", Issuer: "https://issuer.example.com",
+		Subscription: "sub-1", Tenant: "test-tenant", CreationDate: got.CreationDate, ExpirationDate: expiresAt.UTC().Format(time.RFC3339),
+		Status: api_keys.StatusActive, LastUsedAt: got.LastUsedAt, Labels: map[string]string{"env": "prod"},
+	}
+	assert.Equal(t, stored, *got)
+
+	found, err := store.Search(ctx, "alice", "test-tenant", &api_keys.SearchFilters{}, &api_keys.SortParams{}, &api_keys.PaginationParams{Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, found.Keys, 1)
+	// Search returns the times in the time zone of the process, the other queries in UTC.
+	for _, value := range []*string{&found.Keys[0].CreationDate, &found.Keys[0].ExpirationDate, &found.Keys[0].LastUsedAt} {
+		parsed, err := time.Parse(time.RFC3339, *value)
+		require.NoError(t, err)
+		*value = parsed.UTC().Format(time.RFC3339)
+	}
+	assert.Equal(t, stored, found.Keys[0])
+
+	validated, err := store.GetByHash(ctx, "key-hash")
+	require.NoError(t, err)
+	assert.Equal(t, api_keys.ApiKey{
+		ID: stored.ID, Name: stored.Name, Description: stored.Description, Username: stored.Username, Subscription: stored.Subscription, Tenant: stored.Tenant,
+		Groups: []string{"group1", "group2"}, ExpirationDate: stored.ExpirationDate, Status: stored.Status, LastUsedAt: stored.LastUsedAt,
+	}, *validated)
+
+	listed, err := store.List(ctx, "alice", api_keys.PaginationParams{Limit: 1}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []api_keys.ApiKey{{
+		ID: stored.ID, Name: stored.Name, Description: stored.Description, Subscription: stored.Subscription, Tenant: stored.Tenant,
+		CreationDate: stored.CreationDate, ExpirationDate: stored.ExpirationDate, Status: stored.Status, LastUsedAt: stored.LastUsedAt,
+	}}, listed.Keys)
+}
+
+func TestPostgresStore_ReturnsEphemeral(t *testing.T) {
+	ctx := t.Context()
+	store := openStore(t, newSeededDatabase(t), "tenant-a")
+	includeEphemeral := true
+
+	got, err := store.Get(ctx, "tenant-a/ephemeral")
+	require.NoError(t, err)
+	assert.True(t, got.Ephemeral)
+
+	validated, err := store.GetByHash(ctx, "ephemeral")
+	require.NoError(t, err)
+	assert.True(t, validated.Ephemeral)
+
+	found, err := store.Search(ctx, "", "tenant-a", &api_keys.SearchFilters{IncludeEphemeral: &includeEphemeral}, &api_keys.SortParams{}, &api_keys.PaginationParams{Limit: 50})
+	require.NoError(t, err)
+	require.Subset(t, keyNames(found.Keys), []string{"active", "ephemeral"})
+	for _, key := range found.Keys {
+		assert.Equal(t, strings.HasPrefix(key.Name, "ephemeral"), key.Ephemeral, key.Name)
+	}
+}
+
+func TestPostgresStore_PagesAndOrder(t *testing.T) {
+	ctx := t.Context()
+	dbURL := api_keys.NewTestDatabase(t)
+	store := openStore(t, dbURL, "tenant-a")
+	inOneHour, inTwoHours := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
+	addKey := func(store *api_keys.PostgresStore, tenant, username, name string, expiresAt *time.Time, ephemeral bool) {
+		require.NoError(t, store.AddKey(ctx, username, tenant+name, name, name, "", nil, "sub-1", tenant, expiresAt, ephemeral, nil, api_keys.KeyOrigin{}))
+	}
+
+	// given
+	addKey(store, "tenant-a", "alice", "b", &inTwoHours, false)
+	addKey(store, "tenant-a", "alice", "c", &inOneHour, false)
+	addKey(store, "tenant-a", "alice", "a", nil, false)
+	addKey(store, "tenant-a", "alice", "ephemeral", &inOneHour, true)
+	addKey(store, "tenant-a", "bob", "of-bob", nil, false)
+	addKey(openStore(t, dbURL, "tenant-b"), "tenant-b", "alice", "of-tenant-b", nil, false)
+	require.NoError(t, store.UpdateLastUsed(ctx, "tenant-ab"))
+	require.NoError(t, store.UpdateLastUsed(ctx, "tenant-aa"))
+	require.NoError(t, store.Revoke(ctx, "tenant-ac"))
+
+	names := func(result *api_keys.PaginatedResult, err error) []string {
+		require.NoError(t, err)
+		return keyNames(result.Keys)
+	}
+	search := func(by, order string, limit, offset int) (*api_keys.PaginatedResult, error) {
+		return store.Search(ctx, "alice", "tenant-a", &api_keys.SearchFilters{}, &api_keys.SortParams{By: by, Order: order},
+			&api_keys.PaginationParams{Limit: limit, Offset: offset})
+	}
+
+	// then keys without a time are last in both directions, and an unknown order is the default
+	for order, want := range map[[2]string][]string{
+		{"created_at", "asc"}:    {"b", "c", "a"},
+		{"created_at", "desc"}:   {"a", "c", "b"},
+		{"name", "asc"}:          {"a", "b", "c"},
+		{"name", "desc"}:         {"c", "b", "a"},
+		{"expires_at", "asc"}:    {"c", "b", "a"},
+		{"expires_at", "desc"}:   {"b", "c", "a"},
+		{"last_used_at", "asc"}:  {"b", "a", "c"},
+		{"last_used_at", "desc"}: {"a", "b", "c"},
+		{"key_hash", "random()"}: {"a", "c", "b"},
+	} {
+		assert.Equal(t, want, names(search(order[0], order[1], 10, 0)), "%v", order)
+	}
+	assert.Equal(t, []string{"a", "c", "b"}, names(store.List(ctx, "alice", api_keys.PaginationParams{Limit: 10}, nil)))
+	assert.Equal(t, []string{"of-bob", "a", "c", "b"}, names(store.List(ctx, "", api_keys.PaginationParams{Limit: 10}, nil)))
+	assert.Equal(t, []string{"c"}, names(store.List(ctx, "alice", api_keys.PaginationParams{Limit: 10}, []string{"revoked"})))
+
+	// and a full last page has no more keys
+	for name, page := range map[string]func(limit, offset int) (*api_keys.PaginatedResult, error){
+		"Search": func(limit, offset int) (*api_keys.PaginatedResult, error) {
+			return search("created_at", "desc", limit, offset)
+		},
+		"List": func(limit, offset int) (*api_keys.PaginatedResult, error) {
+			return store.List(ctx, "alice", api_keys.PaginationParams{Limit: limit, Offset: offset}, nil)
+		},
+	} {
+		first, err := page(2, 0)
+		assert.Equal(t, []string{"a", "c"}, names(first, err), name)
+		assert.True(t, first.HasMore, name)
+		last, err := page(1, 2)
+		assert.Equal(t, []string{"b"}, names(last, err), name)
+		assert.False(t, last.HasMore, name)
+	}
 }

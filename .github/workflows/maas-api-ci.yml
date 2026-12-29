@@ -8,6 +8,7 @@ on:
       - 'maas-controller/api/maas/v1alpha1/common_types.go'
       # TestUsesOIDCSubjectInSync runs the controller's cases.
       - 'maas-controller/pkg/platform/tenantreconcile/testdata/oidc_identity_mode.json'
+      - 'test/integration/postgresql.sh'
       - '.github/workflows/maas-api-ci.yml'
 
 permissions:
@@ -82,3 +83,21 @@ jobs:
             ${{ env.PROJECT_DIR }}/coverage.out
             ${{ env.PROJECT_DIR }}/coverage.html
           retention-days: 30
+
+  test-postgres:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ env.PROJECT_DIR }}/go.mod
+          cache: true
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/go.sum
+
+      - name: Run PostgreSQL tests
+        run: ../test/integration/postgresql.sh
+        env:
+          CONTAINER_ENGINE: docker

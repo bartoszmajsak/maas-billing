@@ -10,7 +10,7 @@ This guide covers what tests exist in the MaaS project, how to run them, and how
 | **Unit tests** | `maas-controller/pkg/` | Go | `make test` |
 | **E2E tests** | `test/e2e/tests/` | Python (pytest) | `run-tests-quick.sh`, `smoke.sh` |
 | **CI smoke / E2E** | `test/e2e/scripts/prow_run_smoke_test.sh` | Bash + pytest | Konflux integration |
-| **Integration tests** | `test/integration/postgres.sh` | Bash | See [Integration Tests (PostgreSQL)](#integration-tests-postgresql) |
+| **Integration tests** | `maas-api/internal/api_keys/` | Go | `make test-postgres`, see [Integration Tests (PostgreSQL)](#integration-tests-postgresql) |
 | **Integration tests** | [opendatahub-tests](https://github.com/opendatahub-io/opendatahub-tests) | Python (pytest) | ODH CI / Nightly |
 
 ### Repository Structure (Testing)
@@ -111,26 +111,30 @@ Both generate a `coverage.html` report in their respective directories.
 
 ### Integration Tests (PostgreSQL)
 
-Integration tests for `maas-api` verify JSONB storage, GIN index queries, and NULL handling against a real PostgreSQL database.
+Integration tests for `maas-api` run the queries of the API key store, and the upgrade of databases from released versions, against a real PostgreSQL server.
 
-**Integration tests skip protection:**
+The tests have the build tag `integration`, so `make test` doesn't run them. `make test-postgres` runs them on the server in `TEST_DATABASE_URL`. The script below starts a server and calls it, both locally and in the `test-postgres` job of the MaaS API workflow. It fails when the server is missing and when a test is skipped.
 
-Note: `TestPostgres` is compiled with the other unit tests. To avoid the postgresql integration tests running during unit testing with `make test` the following must be true for the postgresql tests to be included in `make test`.
+The user in `TEST_DATABASE_URL` needs the `CREATEDB` privilege and must not be a superuser, so that a migration that needs one fails. As a member of `pg_signal_backend` it can also drop a test database while autovacuum works in it. Its password has to contain an `@`, written as `%40` in the URL, because a test connects with the `@` as it is.
 
-- Build tag check (requires `-tags=integration`)
-- `testing.Short()` check (skipped in short mode)
-- Environment variable check (skips if `TEST_DATABASE_URL` not set)
+What to add to the tests:
+
+- **A migration:** nothing, unless it adds a required column that `newSeededDatabase` has to fill. The upgrade tests apply the migration to keys of released versions, and a second time to a database that already has it.
+- **A query of the store:** a case in `store_postgres_test.go`, and a key in `newSeededDatabase` when the query tells apart a state that isn't there yet.
+- **A release:** a row in `databases` of `TestPostgresUpgradeFromReleasedSchema`.
+
+Each test gets an empty database from `NewTestDatabase`, so the tests don't depend on each other.
 
 `TEST_READ_DATABASE_URL` is optional. When it is not set, read-pool integration tests use
 `TEST_DATABASE_URL` for both independent pools, which validates routing and fallback with
 the real PostgreSQL driver. Set it to a real read-replica URL to exercise the deployed
 database topology.
 
+To start PostgreSQL in a container and run the tests:
+
 ```bash
-./test/integration/postgresql.sh
-if [ $? -eq 0 ]; then 
-  echo "Integration tests passed" 
-fi
+./test/integration/postgresql.sh                                      # podman, port 5432
+CONTAINER_ENGINE=docker PG_PORT=55432 ./test/integration/postgresql.sh
 ```
 
 ### E2E Tests (Python)
