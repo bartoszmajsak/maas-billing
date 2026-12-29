@@ -3747,3 +3747,45 @@ func TestAITenantReconcile_OIDCIdentityModeDefaulting(t *testing.T) {
 		g.Expect(live.Annotations).NotTo(HaveKey(tenantreconcile.AnnotationUseOIDCSub))
 	})
 }
+
+func TestAITenantReconcile_KeepsLoginNameOfExistingTenant(t *testing.T) {
+	g := NewWithT(t)
+	s := aitenantTestScheme(t)
+	// given a tenant that was set up before the identity mode was recorded
+	aitenant := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "team-mode",
+			Namespace:  tenantreconcile.DefaultAITenantNamespace,
+			Finalizers: []string{aitenantFinalizer},
+		},
+	}
+	tenantConfig := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: "ai-tenant-team-mode",
+		},
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&maasv1alpha1.AITenant{}).
+		WithObjects(aitenant, tenantConfig, existingAITenantGateway("team-mode")).
+		Build()
+	r := &AITenantReconciler{
+		Client: cl, Scheme: s, APIReader: cl,
+		GatewayNamespace: "openshift-ingress", TenantNamespace: "models-as-a-service",
+	}
+
+	// when it is reconciled, and again after the status was written
+	for range 3 {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(aitenant)})
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+
+	// then the login name is kept and the choice is recorded
+	var live maasv1alpha1.AITenant
+	g.Expect(cl.Get(t.Context(), client.ObjectKeyFromObject(aitenant), &live)).To(Succeed())
+	g.Expect(live.Annotations).To(HaveKeyWithValue(tenantreconcile.AnnotationUseOIDCSub, "false"))
+	cond := apimeta.FindStatusCondition(live.Status.Conditions, aitenantOIDCModeDefaultedCondition)
+	g.Expect(cond).NotTo(BeNil())
+	g.Expect(cond.Reason).To(Equal("PreExistingTenant"))
+}
