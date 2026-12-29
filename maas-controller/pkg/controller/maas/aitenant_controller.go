@@ -131,6 +131,16 @@ type AITenantReconciler struct {
 // Reconcile drives AITenant bootstrap lifecycle.
 func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = oteljson.IntoContext(ctx)
+	result, err := r.reconcileTenant(ctx, req)
+	// This comes last and on its own. Admission can reject the annotation of an
+	// existing tenant for good, which must be retried but not hold back the rest.
+	if modeErr := r.recordExistingTenantIdentityMode(ctx, req.NamespacedName); modeErr != nil {
+		return ctrl.Result{}, errors.Join(err, modeErr)
+	}
+	return result, err
+}
+
+func (r *AITenantReconciler) reconcileTenant(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var aitenant maasv1alpha1.AITenant
 	if err := r.Get(ctx, req.NamespacedName, &aitenant); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -157,15 +167,28 @@ func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	tenantNamespace := r.tenantNamespaceName(&aitenant)
-	aitenant.Status.TenantNamespace = tenantNamespace
-
 	if migrated, err := r.migrateLegacyTenantPlatformContext(ctx, &aitenant, tenantNamespace); err != nil {
 		setAITenantPhase(&aitenant, "Failed", "LegacyTenantMigrationFailed", err.Error())
 		return ctrl.Result{}, r.updateAITenantStatus(ctx, &aitenant, statusSnapshot)
 	} else if migrated {
+		// The legacy Tenant can be gone by the next pass. The namespace in the status
+		// then still shows that the tenant existed before. The write replaces the whole
+		// status, and the CRD would turn an empty gatewayRef into the default Gateway.
+		aitenant.Status.GatewayRef = r.gatewayRefFor(&aitenant)
+		if err := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
+	// With a namespace the tenant is an existing one: an earlier pass has set it, or this
+	// one has just seen a legacy Tenant, which can be gone at the next read.
+	if aitenant.Status.TenantNamespace == "" {
+		if err := r.recordNewTenantIdentityMode(ctx, req.NamespacedName); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	aitenant.Status.TenantNamespace = tenantNamespace
 	gatewayRef := r.gatewayRefFor(&aitenant)
 	aitenant.Status.GatewayRef = gatewayRef
 	if err := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); err != nil {
@@ -814,6 +837,9 @@ func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Cont
 	if err := r.get(ctx, key, &legacy); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
+	// Also when the migration fails: it shows that the tenant existed before, even if
+	// the legacy Tenant is deleted later (see recordExistingTenantIdentityMode).
+	aitenant.Status.TenantNamespace = tenantNamespace
 
 	base := aitenant.DeepCopy()
 	if aitenant.Spec.OIDC == nil && legacy.Spec.ExternalOIDC != nil {
@@ -840,6 +866,8 @@ func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Cont
 	if err := r.Patch(ctx, aitenant, client.MergeFrom(base)); err != nil {
 		return false, fmt.Errorf("patch AITenant with legacy Tenant platform context: %w", err)
 	}
+	// The reply to the patch has the stored status.
+	aitenant.Status.TenantNamespace = tenantNamespace
 	return true, nil
 }
 
@@ -1977,7 +2005,14 @@ func (r *AITenantReconciler) updateAITenantStatus(ctx context.Context, aitenant 
 		if err := r.get(ctx, client.ObjectKeyFromObject(aitenant), live); err != nil {
 			return err
 		}
-		live.Status = *desired
+		recorded := apimeta.FindStatusCondition(live.Status.Conditions, tenantreconcile.ConditionOIDCIdentityModeDefaulted)
+		live.Status = *desired.DeepCopy()
+		// This replaces the whole status. patchOIDCIdentityMode writes the identity
+		// mode on its own, so keep it here. Without it, a pass that started before
+		// the record would turn a tenant that uses the subject back to the login name.
+		if recorded != nil {
+			apimeta.SetStatusCondition(&live.Status.Conditions, *recorded)
+		}
 		if err := r.Status().Update(ctx, live); err != nil {
 			return err
 		}

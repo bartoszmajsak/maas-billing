@@ -92,7 +92,7 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 | phase | string | High-level lifecycle phase. One of `Pending`, `Active`, `Failed`, or `Terminating`. |
 | tenantNamespace | string | Reconciled tenant namespace. |
 | gatewayRef | TenantGatewayRef | Resolved reference to the tenant Gateway. |
-| conditions | []Condition | Latest observations. |
+| conditions | []Condition | Latest observations. See [User identity](../../advanced-administration/external-oidc.md#user-identity) for `OIDCIdentityModeDefaulted` and the `maas.opendatahub.io/use-oidc-sub` annotation. Do not remove `OIDCIdentityModeDefaulted`: the controller would treat the tenant as one from before the upgrade. |
 
 ---
 

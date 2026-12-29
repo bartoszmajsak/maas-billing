@@ -156,6 +156,7 @@ class TestHeaderSpoofing:
                 "X-MaaS-Group",
             ),
             ({"X-MaaS-KeyName": "forged-prod-key"}, "X-MaaS-KeyName"),
+            ({"X-MaaS-Issuer": "https://forged.example.com"}, "X-MaaS-Issuer"),
             (
                 {"X-MaaS-Identity": '{"source":"authorino","claims":{}}'},
                 "X-MaaS-Identity",
@@ -169,6 +170,7 @@ class TestHeaderSpoofing:
             "username-only",
             "group-only",
             "keyname-only",
+            "issuer-only",
             "identity-envelope",
             "admin-scope",
         ],
