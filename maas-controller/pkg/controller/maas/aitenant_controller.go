@@ -752,10 +752,10 @@ func (r *AITenantReconciler) legacyGatewayNameIsSharedDefault(aitenant *maasv1al
 
 // ensureOIDCIdentityModeDefault records, exactly once per AITenant, which OIDC
 // identity resolution mode applies. A tenant whose MaasTenantConfig already
-// exists when first observed predates subject-claim defaulting: if the
-// use-oidc-sub annotation is not set, it is added with value "false" so the
-// tenant keeps login-handle resolution. A tenant observed without an existing
-// MaasTenantConfig was created after the change and defaults to subject-claim
+// exists when first observed, or that only has the legacy Tenant of 3.4, predates
+// subject-claim defaulting: if the use-oidc-sub annotation is not set, it is
+// added with value "false" so the tenant keeps login-handle resolution. A tenant
+// observed without either was created after the change and defaults to subject-claim
 // resolution with no annotation. The recorded condition makes the decision
 // durable, so a later removal of the annotation is not overridden.
 func (r *AITenantReconciler) ensureOIDCIdentityModeDefault(ctx context.Context, aitenant *maasv1alpha1.AITenant) error {
@@ -770,6 +770,14 @@ func (r *AITenantReconciler) ensureOIDCIdentityModeDefault(ctx context.Context, 
 		return fmt.Errorf("checking tenant config %s/%s for identity mode defaulting: %w", tenantNamespace, maasv1alpha1.MaasTenantConfigInstanceName, err)
 	}
 	preExisting := err == nil
+	if !preExisting {
+		// The MaasTenantConfig of a legacy Tenant is created later in this reconcile.
+		err := r.get(ctx, client.ObjectKey{Namespace: tenantNamespace, Name: maasv1alpha1.TenantInstanceName}, &maasv1alpha1.Tenant{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("checking legacy Tenant %s/%s for identity mode defaulting: %w", tenantNamespace, maasv1alpha1.TenantInstanceName, err)
+		}
+		preExisting = err == nil
+	}
 
 	reason, message := "NewTenant",
 		"tenant defaults to subject-claim OIDC identity resolution; set the use-oidc-sub annotation to \"false\" to keep login-handle resolution"

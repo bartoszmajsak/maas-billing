@@ -3684,6 +3684,30 @@ func TestAITenantReconcile_OIDCIdentityModeDefaulting(t *testing.T) {
 		g.Expect(cond.Reason).To(Equal("PreExistingTenant"))
 	})
 
+	t.Run("tenant that only has a legacy Tenant is annotated to keep login-handle resolution", func(t *testing.T) {
+		g := NewWithT(t)
+		s := aitenantTestScheme(t)
+		aitenant := newAITenant(nil, nil)
+		legacyTenant := &maasv1alpha1.Tenant{
+			ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.TenantInstanceName, Namespace: "ai-tenant-team-mode"},
+		}
+		cl := fake.NewClientBuilder().
+			WithScheme(s).
+			WithStatusSubresource(&maasv1alpha1.AITenant{}).
+			WithObjects(aitenant, legacyTenant).
+			Build()
+		r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, TenantNamespace: "models-as-a-service"}
+
+		g.Expect(r.ensureOIDCIdentityModeDefault(t.Context(), aitenant)).To(Succeed())
+
+		var live maasv1alpha1.AITenant
+		g.Expect(cl.Get(t.Context(), client.ObjectKeyFromObject(aitenant), &live)).To(Succeed())
+		g.Expect(live.Annotations).To(HaveKeyWithValue(tenantreconcile.AnnotationUseOIDCSub, "false"))
+		cond := apimeta.FindStatusCondition(live.Status.Conditions, aitenantOIDCModeDefaultedCondition)
+		g.Expect(cond).NotTo(BeNil())
+		g.Expect(cond.Reason).To(Equal("PreExistingTenant"))
+	})
+
 	t.Run("new tenant defaults to subject-claim resolution without annotation", func(t *testing.T) {
 		g := NewWithT(t)
 		s := aitenantTestScheme(t)
