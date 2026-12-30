@@ -3,7 +3,9 @@ package authpolicy_test
 import (
 	"errors"
 	"testing"
+	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/authpolicy"
@@ -63,6 +65,10 @@ func createPolicy(name string, users []string, groups []string, modelRefs []map[
 
 func TestAuthorizedModels(t *testing.T) {
 	log := logger.New(false)
+	deletedPolicy := createPolicy("policy-1", []string{"alice"}, nil, []map[string]string{
+		{"name": "model-a", "namespace": "llm"},
+	})
+	deletedPolicy.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
 
 	tests := []struct {
 		name             string
@@ -143,6 +149,27 @@ func TestAuthorizedModels(t *testing.T) {
 				{Namespace: "llm", Name: "model-a"},
 				{Namespace: "llm", Name: "model-b"},
 				{Namespace: "other", Name: "model-c"},
+			},
+		},
+		{
+			name: "subjects match exactly, as in the gateway policy",
+			policies: []*unstructured.Unstructured{
+				createPolicy("policy-1", []string{"alice"}, []string{"team-a"}, []map[string]string{
+					{"name": "model-a", "namespace": "llm"},
+				}),
+			},
+			groups:   []string{" team-a"},
+			username: "alice ",
+			unexpectedModels: []authpolicy.ModelKey{
+				{Namespace: "llm", Name: "model-a"},
+			},
+		},
+		{
+			name:     "policy that is being deleted grants nothing",
+			policies: []*unstructured.Unstructured{deletedPolicy},
+			username: "alice",
+			unexpectedModels: []authpolicy.ModelKey{
+				{Namespace: "llm", Name: "model-a"},
 			},
 		},
 		{
