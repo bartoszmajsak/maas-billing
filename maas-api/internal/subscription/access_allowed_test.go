@@ -58,9 +58,9 @@ func createOwnedSubscription(t *testing.T, name, phase, readyStatus, readyReason
 	return sub
 }
 
-// The gateway policy of 3.6 takes accessAllowed from the maas-api of 3.5 until an upgrade has
-// replaced it. The field main has the answers of main (4bff86bab) for the same objects. This
-// release may refuse what main allows, never the other way around.
+// The gateway policy of 3.6 takes accessAllowed and selectedGuardrailChecks from the maas-api of
+// 3.5 until an upgrade has replaced it. The field main has the answers of main (4bff86bab) for the
+// same objects. This release may refuse what main allows, never the other way around.
 func TestHandler_SelectSubscription_AccessAllowed(t *testing.T) {
 	now := &metav1.Time{Time: time.Now()}
 	deletedSub := createOwnedSubscription(t, "deleted", phaseActive, "True", "", "granted")
@@ -206,6 +206,18 @@ func TestHandler_SelectSubscription_AccessAllowed(t *testing.T) {
 			}
 			if accessAllowed && !tt.main.allowed {
 				t.Errorf("allowed, but main denies: %s", w.Body)
+			}
+
+			selectedChecks, found := body["selectedGuardrailChecks"]
+			if errorCode != "" {
+				if found {
+					t.Errorf("error answer has selectedGuardrailChecks: %s", w.Body)
+				}
+				return
+			}
+			// The policy of 3.6 denies when the field is missing or null, or names a check it doesn't know.
+			if checks, ok := selectedChecks.(map[string]any); !ok || len(checks) != 0 {
+				t.Errorf("selectedGuardrailChecks isn't an empty map: %s", w.Body)
 			}
 		})
 	}

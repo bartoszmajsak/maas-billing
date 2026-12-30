@@ -918,6 +918,7 @@ func toResponseWithResolvedModel(sub *subscription, resolvedModel string) *Selec
 func (s *Selector) toSelectionResponse(sub *subscription, groups []string, username, requestedModel string) *SelectResponse {
 	resp := toResponseWithResolvedModel(sub, requestedModel)
 	resp.AccessAllowed = s.isModelAccessAllowed(sub, groups, username, requestedModel)
+	resp.SelectedGuardrailChecks = &map[string]bool{}
 	return resp
 }
 

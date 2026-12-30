@@ -37,6 +37,11 @@ type SelectResponse struct {
 	// The policy of 3.5 doesn't read it. No omitempty, because false is a denial.
 	AccessAllowed bool `json:"accessAllowed"`
 
+	// SelectedGuardrailChecks is an empty map for a selected subscription, because this release has
+	// no guardrails. The gateway policy of 3.6 also denies without it. A pointer, because omitempty
+	// drops an empty map.
+	SelectedGuardrailChecks *map[string]bool `json:"selectedGuardrailChecks,omitempty"`
+
 	// Health fields (populated from status and metadata)
 	Phase             string `json:"phase"`                       // Subscription phase: "Active", "Degraded", "Failed", "Pending", or "" (always serialized for Authorino OPA rules)
 	Ready             bool   `json:"ready"`                       // Whether subscription is ready (from Ready condition)
