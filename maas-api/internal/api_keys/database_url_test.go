@@ -9,13 +9,13 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
 )
 
-func TestEncodeCredentials(t *testing.T) {
+func TestEscapeRawAt(t *testing.T) {
 	//nolint:gosec // G101: made-up credentials
 	tests := []struct{ name, url, want string }{
 		{
 			name: "encoded credentials",
 			url:  "postgresql://us%40er:p%40ss%2f@db.example.com:5432/db",
-			want: "postgresql://us%40er:p%40ss%2f@db.example.com:5432/db",
+			want: "postgresql://us%40er:p%40ss%2F@db.example.com:5432/db",
 		},
 		{
 			name: "raw @ in password",
@@ -62,10 +62,35 @@ func TestEncodeCredentials(t *testing.T) {
 			url:  "postgresql://db.example.com:5432/db?user=user@server",
 			want: "postgresql://db.example.com:5432/db?user=user@server",
 		},
+		{
+			name: "no credentials and no database",
+			url:  "postgresql://db.example.com?user=a@b",
+			want: "postgresql://db.example.com/?user=a@b",
+		},
+		{
+			name: "no credentials and no database, several @ in query",
+			url:  "postgresql://db.example.com:5432?password=p@s@s&user=user@server&sslmode=verify-full%",
+			want: "postgresql://db.example.com:5432/?password=p@s@s&user=user@server&sslmode=verify-full%",
+		},
+		{
+			name: "host only in query",
+			url:  "postgresql://?host=db.example.com&password=pass",
+			want: "postgresql://?host=db.example.com&password=pass",
+		},
+		{
+			name: "raw ? in password after digits, which look like a port",
+			url:  "postgresql://user:2026?a=b@db.example.com/db",
+			want: "postgresql://user:2026?a=b@db.example.com/db",
+		},
+		{
+			name: "raw @ and ^ in password, which net/url rejects",
+			url:  "postgresql://user:p@s^s@db.example.com/db",
+			want: "postgresql://user:p@s^s@db.example.com/db",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, encodeCredentials(tt.url))
+			assert.Equal(t, tt.want, escapeRawAt(tt.url))
 		})
 	}
 }
