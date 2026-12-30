@@ -1,0 +1,49 @@
+name: Controller test timings
+
+on:
+  push:
+    branches: ['upstream/maas/ci/controller-test-benchmark']
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'bartoszmajsak/maas-billing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3, 4, 5]
+    defaults:
+      run:
+        working-directory: maas-controller
+    env:
+      USE_EXISTING_CLUSTER: "false"
+      TRIAL: ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v6
+        with:
+          go-version-file: maas-controller/go.mod
+          cache: false
+      - name: Restore unmodified tests for the reference run
+        if: matrix.trial == 5
+        run: git restore --source=de408ee2d1fb91df7652fb687deb0cf3e203e8bc -- pkg/controller/maas
+      - name: Prepare controller tests
+        run: |
+          make tidy setup-envtest test-groupname-sync
+          assets="$(bin/tools/setup-envtest use -i --bin-dir "$PWD/bin/tools" -p path)"
+          test -x "$assets/kube-apiserver"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+      - name: Run the controller module
+        run: |
+          case "$TRIAL" in
+            1|3) python3 ../.github/controller-benchmark.py single split ;;
+            2|4) python3 ../.github/controller-benchmark.py split single ;;
+            5) python3 ../.github/controller-benchmark.py original ;;
+          esac
