@@ -1,4 +1,4 @@
-"""Measure both controller test schedules in a single Linux runner."""
+"""Measure each cumulative change in a single Linux runner."""
 import collections
 import json
 import os
@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import resource
 import subprocess
-import sys
 import time
 
 PACKAGE = Path("pkg/controller/maas")
@@ -81,10 +80,8 @@ def trial(mode, other_packages):
 
     launch("module", ["go", "test", "-count=1", "-race", "-timeout=20m",
                       f"-coverprofile={dest}/module.cov", *other_packages])
-    groups = {"env": ["-test.run=" + ENVTEST], "other": ["-test.skip=" + ENVTEST]} if mode == "split" else {"all": []}
-    for name, flags in groups.items():
-        launch(name, [str(BINARY), "-test.v", "-test.timeout=20m",
-                      f"-test.coverprofile={dest}/{name}.cov", *flags], PACKAGE)
+    launch("all", [str(BINARY), "-test.v", "-test.timeout=20m",
+                   f"-test.coverprofile={dest}/all.cov"], PACKAGE)
     peak = 0
     while len(durations) < len(processes):
         peak = max(peak, rss(p.pid for p in processes.values()))
@@ -98,12 +95,12 @@ def trial(mode, other_packages):
         if proc.returncode:
             print(log[-3000:])
             raise RuntimeError(f"{name} exited with {proc.returncode}")
-        if name in groups:
+        if name == "all":
             results = re.findall(r"^\s*--- (PASS|SKIP|FAIL): (\S+) \(", log, re.M)
             if not results:
                 raise RuntimeError(f"empty test group {name}")
             tests.update(results)
-            if name in ("env", "all") and "Ran 3 of 3 Specs" not in log:
+            if "Ran 3 of 3 Specs" not in log:
                 raise RuntimeError("envtest specs did not run")
     if len([case for status, case in tests if status == "PASS" and re.fullmatch(ENVTEST, case)]) != 7:
         raise RuntimeError("missing envtest group")
@@ -114,12 +111,12 @@ def trial(mode, other_packages):
     subprocess.run(["go", "tool", "cover", "-html=" + str(coverage), "-o", str(dest / "coverage.html")], check=True)
     stats = dict(mode=mode, total_s=round(time.monotonic() - start, 2),
                  cpu_s=round(cpu() - start_cpu, 2), peak_rss_mib=round(peak / 2**20),
-                 elapsed_s=durations, package_s=max(durations[name] for name in groups),
+                 elapsed_s=durations, package_s=durations["all"],
                  tests=tests.total(), skips=sum(n for (status, _), n in tests.items() if status == "SKIP"),
                  blocks=len(blocks), statements=sum(int(b.split()[-1]) for b in blocks))
     print("RESULT", json.dumps(stats), flush=True)
     (dest / "stats.json").write_text(json.dumps(stats))
-    return tests, blocks
+    return tests, stats
 
 
 def main():
@@ -128,19 +125,44 @@ def main():
     print("CPUs", len(os.sched_getaffinity(0)), Path("/proc/meminfo").read_text().splitlines()[0], flush=True)
     packages = subprocess.check_output(["go", "list", "./..."], text=True).splitlines()
     packages.remove(subprocess.check_output(["go", "list", "./" + str(PACKAGE)], text=True).strip())
-    start = time.monotonic()
-    subprocess.run(["go", "test", "-race", "-cover", "-c", "-o", str(BINARY), "./" + str(PACKAGE)], check=True)
     subprocess.run(["go", "test", "-race", "-cover", "-run", "^$", *packages], check=True)
-    print("Build and warm up", round(time.monotonic() - start, 2), flush=True)
-    runs = {mode: trial(mode, packages) for mode in sys.argv[1:]}
-    if "single" in runs and "split" in runs:
-        single, first = runs["single"]
-        split, second = runs["split"]
-        if single != split:
-            raise RuntimeError(f"missing {single - split}, additional {split - single}")
-        print("Same test names and results", single.total())
-        for label, blocks in (("single only", first - second), ("split only", second - first)):
-            print(label, len(blocks), [b.rsplit("/", 1)[-1] for b in sorted(blocks)][:24])
+
+    # These are the PR revisions and their exact Git trees. Rebasing on
+    # the squash of #2048 changed only the commit IDs. The benchmark branch
+    # contains the same trees and adds the measurement scripts separately.
+    revisions = {
+        "8ca50f7a7": "487174807f347258b276d621eeef44824c948a4a",
+        "9caf2db94": "3f3cd4627eb51300538f2b868edde0c20cbf13db",
+        "0983669b2": "63797891534428300a4fba70ee63ced813afed95",
+        "6c2fa1338": "a89f089cbe4d69489b328d0556551271270c8845",
+    }
+    # Balance both the position and the immediately preceding revision.
+    orders = [(0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1)]
+    runs = {}
+    for index in orders[int(os.environ["TRIAL"]) - 1]:
+        name, tree = list(revisions.items())[index]
+        subprocess.run(["git", "restore", "--source=" + tree, "--", str(PACKAGE)], check=True)
+        subprocess.run(["git", "diff", "--exit-code", tree, "--", str(PACKAGE)], check=True)
+        subprocess.run(["go", "test", "-race", "-cover", "-c", "-o", str(BINARY), "./" + str(PACKAGE)], check=True)
+        runs[name] = trial(name, packages)
+
+    baseline, *changes = revisions
+    before, base_stats = runs[baseline]
+    expected = before + collections.Counter({("PASS", "TestAuthorinoGatewayIsolatesRequests"): 1})
+    for name in changes:
+        cases, stats = runs[name]
+        if cases != expected or stats["skips"]:
+            raise RuntimeError(f"{name} missing {expected - cases}, additional {cases - expected}, skips {stats['skips']}")
+    print("All original cases passed plus one isolation test, no skips")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+        print("Single process per package, race detector and atomic coverage enabled. Times exclude compilation.\n", file=summary)
+        print("| Revision | Package seconds | Saved vs base | Cases |", file=summary)
+        print("| --- | ---: | ---: | ---: |", file=summary)
+        for name in revisions:
+            stats = runs[name][1]
+            seconds = stats["package_s"]
+            saved = base_stats["package_s"] - seconds
+            print(f"| `{name}` | {seconds:.2f} | {saved:.2f} s | {stats['tests']} |", file=summary)
 
 
 if __name__ == "__main__":
