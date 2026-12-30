@@ -28,6 +28,15 @@ type UserContext struct {
 	Username string   `json:"username"`
 	Groups   []string `json:"groups"`
 	Tenant   string   `json:"tenant"`
+	// DisplayName is the user-friendly name for display purposes only; it is
+	// captured from the optional display-name header and never used for
+	// authorization decisions.
+	DisplayName string `json:"displayName,omitempty"`
+	// Issuer is the identity provider that issued the token, captured from
+	// the optional issuer header. It is recorded in the API key record at
+	// mint time and never used for authorization decisions. Empty for
+	// tenants that have not opted in to subject-claim identity.
+	Issuer string `json:"issuer,omitempty"`
 }
 
 type Token struct {

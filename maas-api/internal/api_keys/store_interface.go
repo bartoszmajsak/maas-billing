@@ -36,6 +36,11 @@ type MetadataStore interface {
 	//     per-key salt encoded in the API key format (sk-oai-{embedded_key_id}_{secret})
 	//   - userGroups: array of user's groups (used for authorization)
 	//   - ephemeral: marks the key as short-lived for programmatic use
+	//   - displayName: optional display-only name snapshot (empty when the identity
+	//     provider supplies no display name; never used for authorization)
+	//   - issuer: optional provenance snapshot of the identity provider that
+	//     issued the minting token (empty for keys minted under legacy
+	//     identity resolution; never used for authorization)
 	//
 	// Note: keyPrefix is NOT stored (security - reduces brute-force attack surface).
 	AddKey(ctx context.Context,
@@ -48,7 +53,9 @@ type MetadataStore interface {
 		subscription,
 		tenant string,
 		expiresAt *time.Time,
-		ephemeral bool) error
+		ephemeral bool,
+		displayName,
+		issuer string) error
 
 	// Search returns API keys matching the search criteria.
 	// Supports filtering, sorting, and pagination.

@@ -254,6 +254,8 @@ func (h *Handler) CreateAPIKey(c *gin.Context) {
 	result, err := h.service.CreateAPIKey(
 		c.Request.Context(),
 		user.Username,
+		user.DisplayName,
+		user.Issuer,
 		user.Groups,
 		name,
 		req.Description,
@@ -488,6 +490,18 @@ func (h *Handler) SearchAPIKeys(c *gin.Context) {
 			})
 			return
 		}
+	}
+
+	// Validate identity format values
+	if req.Filters.IdentityFormat != nil && *req.Filters.IdentityFormat != "" {
+		trimmed := strings.TrimSpace(*req.Filters.IdentityFormat)
+		if !ValidIdentityFormats[trimmed] {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": fmt.Sprintf("invalid identityFormat '%s': must be name or sub", *req.Filters.IdentityFormat),
+			})
+			return
+		}
+		req.Filters.IdentityFormat = &trimmed
 	}
 
 	// Determine target username for filtering

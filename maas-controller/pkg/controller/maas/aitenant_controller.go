@@ -73,6 +73,16 @@ const (
 	aitenantAPIKeysRevokedAnnotation = "maas.opendatahub.io/api-keys-revoked" //nolint:gosec // Annotation name, not a credential.
 	aitenantAPIKeysRevokedCondition  = "APIKeysRevoked"
 
+	// aitenantOIDCModeDefaultedCondition records that the AITenant controller
+	// has evaluated which OIDC identity resolution mode applies to the tenant.
+	// It is set exactly once per tenant: pre-existing tenants (their tenant
+	// config already existed when first observed) are annotated to keep the
+	// previous login-handle resolution; tenants created afterwards default to
+	// subject-claim resolution. The condition prevents the controller from
+	// re-evaluating the mode later, so removing the annotation is a durable
+	// way for an administrator to adopt subject-claim resolution.
+	aitenantOIDCModeDefaultedCondition = "OIDCIdentityModeDefaulted"
+
 	gatewayLabelsAnnotation = "maas.opendatahub.io/gateway-selector-labels"
 
 	aitenantAPIKeyCleanupServiceAccountName = "maas-api-cleanup"
@@ -139,6 +149,10 @@ func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+
+	if err := r.ensureOIDCIdentityModeDefault(ctx, &aitenant); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	statusSnapshot := aitenant.Status.DeepCopy()
@@ -734,6 +748,67 @@ func (r *AITenantReconciler) legacyGatewayNameIsSharedDefault(aitenant *maasv1al
 		defaultGatewayName = legacyDefaultGatewayName
 	}
 	return aitenant.Name != tenantreconcile.DefaultAITenantName && gatewayName == defaultGatewayName
+}
+
+// ensureOIDCIdentityModeDefault records, exactly once per AITenant, which OIDC
+// identity resolution mode applies. A tenant whose MaasTenantConfig already
+// exists when first observed, or that only has the legacy Tenant of 3.4, predates
+// subject-claim defaulting: if the use-oidc-sub annotation is not set, it is
+// added with value "false" so the tenant keeps login-handle resolution. A tenant
+// observed without either was created after the change and defaults to subject-claim
+// resolution with no annotation. The recorded condition makes the decision
+// durable, so a later removal of the annotation is not overridden.
+func (r *AITenantReconciler) ensureOIDCIdentityModeDefault(ctx context.Context, aitenant *maasv1alpha1.AITenant) error {
+	if apimeta.FindStatusCondition(aitenant.Status.Conditions, aitenantOIDCModeDefaultedCondition) != nil {
+		return nil
+	}
+
+	tenantNamespace := r.tenantNamespaceName(aitenant)
+	var existingConfig maasv1alpha1.MaasTenantConfig
+	err := r.Get(ctx, client.ObjectKey{Namespace: tenantNamespace, Name: maasv1alpha1.MaasTenantConfigInstanceName}, &existingConfig)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("checking tenant config %s/%s for identity mode defaulting: %w", tenantNamespace, maasv1alpha1.MaasTenantConfigInstanceName, err)
+	}
+	preExisting := err == nil
+	if !preExisting {
+		// The MaasTenantConfig of a legacy Tenant is created later in this reconcile.
+		err := r.get(ctx, client.ObjectKey{Namespace: tenantNamespace, Name: maasv1alpha1.TenantInstanceName}, &maasv1alpha1.Tenant{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("checking legacy Tenant %s/%s for identity mode defaulting: %w", tenantNamespace, maasv1alpha1.TenantInstanceName, err)
+		}
+		preExisting = err == nil
+	}
+
+	reason, message := "NewTenant",
+		"tenant defaults to subject-claim OIDC identity resolution; set the use-oidc-sub annotation to \"false\" to keep login-handle resolution"
+	if preExisting {
+		reason, message = "PreExistingTenant",
+			"tenant predates subject-claim defaulting and keeps login-handle OIDC identity resolution via the use-oidc-sub annotation; remove the annotation to adopt subject-claim resolution"
+		if _, set := aitenant.Annotations[tenantreconcile.AnnotationUseOIDCSub]; !set {
+			base := aitenant.DeepCopy()
+			if aitenant.Annotations == nil {
+				aitenant.Annotations = map[string]string{}
+			}
+			aitenant.Annotations[tenantreconcile.AnnotationUseOIDCSub] = "false"
+			if err := r.Patch(ctx, aitenant, client.MergeFrom(base)); err != nil {
+				return fmt.Errorf("defaulting use-oidc-sub annotation on AITenant %s/%s: %w", aitenant.Namespace, aitenant.Name, err)
+			}
+		}
+	}
+
+	statusBase := aitenant.DeepCopy()
+	apimeta.SetStatusCondition(&aitenant.Status.Conditions, metav1.Condition{
+		Type:               aitenantOIDCModeDefaultedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: aitenant.Generation,
+		LastTransitionTime: metav1.Now(),
+	})
+	if err := r.Status().Patch(ctx, aitenant, client.MergeFrom(statusBase)); err != nil {
+		return fmt.Errorf("recording identity mode defaulting on AITenant %s/%s: %w", aitenant.Namespace, aitenant.Name, err)
+	}
+	return nil
 }
 
 func (r *AITenantReconciler) ensureTenantConfig(ctx context.Context, aitenant *maasv1alpha1.AITenant) (bool, bool, error) {

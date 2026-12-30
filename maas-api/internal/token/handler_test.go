@@ -169,3 +169,39 @@ func TestExtractUserInfoOptional(t *testing.T) {
 		assert.Equal(t, "AUTH_FAILURE", body["exceptionCode"])
 	})
 }
+
+// TestExtractUserInfo_IssuerHeader verifies that the optional issuer header is
+// captured into the user context for recording at key mint time, and that an
+// absent header is tolerated.
+func TestExtractUserInfo_IssuerHeader(t *testing.T) {
+	router := setupRouter(t)
+
+	t.Run("IssuerCaptured", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set(constant.HeaderUsername, "testuser")
+		req.Header.Set(constant.HeaderGroup, `["group1"]`)
+		req.Header.Set(constant.HeaderIssuer, "https://keycloak.example.com/realms/test")
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var body token.UserContext
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		assert.Equal(t, "https://keycloak.example.com/realms/test", body.Issuer)
+	})
+
+	t.Run("AbsentIssuerIsEmpty", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set(constant.HeaderUsername, "testuser")
+		req.Header.Set(constant.HeaderGroup, `["group1"]`)
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var body token.UserContext
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		assert.Empty(t, body.Issuer)
+	})
+}

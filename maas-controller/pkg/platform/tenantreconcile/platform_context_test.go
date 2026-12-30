@@ -153,3 +153,62 @@ func TestResolvePlatformContext_AITenantNameAnnotationRequired(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), AnnotationAITenantName)
 }
+
+func TestResolvePlatformContext_UseOIDCSubAnnotation(t *testing.T) {
+	scheme := platformContextTestScheme(t)
+	newTenant := func(aitenantAnnotations map[string]string) *maasv1alpha1.Tenant {
+		return &maasv1alpha1.Tenant{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      maasv1alpha1.TenantInstanceName,
+				Namespace: "ai-tenant-redteam",
+				Labels: map[string]string{
+					LabelManagedByAITenant: "true",
+					LabelTenantName:        "redteam",
+					LabelTenantNamespace:   "ai-tenant-redteam",
+				},
+				Annotations: map[string]string{
+					AnnotationAITenantName:      "redteam",
+					AnnotationAITenantNamespace: DefaultAITenantNamespace,
+				},
+			},
+		}
+	}
+	newAITenant := func(annotations map[string]string) *maasv1alpha1.AITenant {
+		return &maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "redteam",
+				Namespace:   DefaultAITenantNamespace,
+				Annotations: annotations,
+			},
+			Spec: maasv1alpha1.AITenantSpec{
+				OIDC: &maasv1alpha1.TenantExternalOIDCConfig{
+					IssuerURL: "https://issuer.example.com/realms/redteam",
+					ClientID:  "redteam-client",
+				},
+			},
+			Status: maasv1alpha1.AITenantStatus{
+				GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: "openshift-ingress", Name: "redteam-gateway"},
+			},
+		}
+	}
+
+	cases := []struct {
+		name       string
+		annotation map[string]string
+		wantSub    bool
+	}{
+		{"annotation false opts out", map[string]string{AnnotationUseOIDCSub: "false"}, false},
+		{"absent annotation defaults to sub", nil, true},
+		{"annotation true uses sub", map[string]string{AnnotationUseOIDCSub: "true"}, true},
+		{"unrelated value uses sub", map[string]string{AnnotationUseOIDCSub: "yes"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(newTenant(nil), newAITenant(tc.annotation)).Build()
+			got, err := ResolvePlatformContext(context.Background(), client, newTenant(nil), maasv1alpha1.TenantGatewayRef{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSub, got.UseOIDCSub)
+		})
+	}
+}

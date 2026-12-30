@@ -119,10 +119,17 @@ func (h *Handler) ExtractUserInfo() gin.HandlerFunc {
 
 		// Create UserContext from headers and handler config.
 		// Tenant comes from TENANT_NAME env var set during maas-api deployment.
+		// DisplayName is optional display-only metadata; an absent header is
+		// normal (e.g. identity provider without a display-name claim).
+		// Issuer is optional provenance metadata recorded at key mint time;
+		// an absent header is normal for tenants that have not opted in to
+		// subject-claim identity.
 		userContext := &UserContext{
-			Username: username,
-			Groups:   groups,
-			Tenant:   h.tenantName,
+			Username:    username,
+			Groups:      groups,
+			Tenant:      h.tenantName,
+			DisplayName: strings.TrimSpace(c.GetHeader(constant.HeaderDisplayName)),
+			Issuer:      strings.TrimSpace(c.GetHeader(constant.HeaderIssuer)),
 		}
 
 		h.logger.Debug("Extracted user info from headers",
@@ -200,9 +207,11 @@ func (h *Handler) ExtractUserInfoOptional() gin.HandlerFunc {
 		}
 
 		userContext := &UserContext{
-			Username: username,
-			Groups:   groups,
-			Tenant:   h.tenantName,
+			Username:    username,
+			Groups:      groups,
+			Tenant:      h.tenantName,
+			DisplayName: strings.TrimSpace(c.GetHeader(constant.HeaderDisplayName)),
+			Issuer:      strings.TrimSpace(c.GetHeader(constant.HeaderIssuer)),
 		}
 
 		h.logger.Debug("Extracted user info from headers",

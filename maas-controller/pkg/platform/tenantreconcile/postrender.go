@@ -224,7 +224,7 @@ func patchAuthPolicyWithOIDC(log logr.Logger, resource *unstructured.Unstructure
 		return fmt.Errorf("failed to set oidc-client-bound: %w", err)
 	}
 	if err := unstructured.SetNestedField(resource.Object, map[string]any{
-		"expression": `has(auth.identity.preferred_username) ? auth.identity.preferred_username : (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username)`,
+		"expression": `has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username`,
 	}, "spec", "rules", "response", "success", "headers", "X-MaaS-Username-OC", "plain"); err != nil {
 		return fmt.Errorf("failed to set X-MaaS-Username-OC: %w", err)
 	}
