@@ -32,6 +32,11 @@ type SelectResponse struct {
 	// gateway AuthPolicy to build selected_subscription_key for TokenRateLimitPolicy.
 	ResolvedModel string `json:"resolvedModel,omitempty"`
 
+	// AccessAllowed says whether a MaaSAuthPolicy grants the user the requested model. The gateway
+	// policy of 3.6 denies without it and calls this release until an upgrade has replaced the pods.
+	// The policy of 3.5 doesn't read it. No omitempty, because false is a denial.
+	AccessAllowed bool `json:"accessAllowed"`
+
 	// Health fields (populated from status and metadata)
 	Phase             string `json:"phase"`                       // Subscription phase: "Active", "Degraded", "Failed", "Pending", or "" (always serialized for Authorino OPA rules)
 	Ready             bool   `json:"ready"`                       // Whether subscription is ready (from Ready condition)

@@ -237,7 +237,7 @@ func (s *Selector) Select(groups []string, username string, requestedSubscriptio
 				if err := checkModelHealth(&sub, requestedModel); err != nil {
 					return nil, err
 				}
-				return toResponseWithResolvedModel(&sub, requestedModel), nil
+				return s.toSelectionResponse(&sub, groups, username, requestedModel), nil
 			}
 		}
 
@@ -257,7 +257,7 @@ func (s *Selector) Select(groups []string, username string, requestedSubscriptio
 				if err := checkModelHealth(&sub, requestedModel); err != nil {
 					return nil, err
 				}
-				return toResponseWithResolvedModel(&sub, requestedModel), nil
+				return s.toSelectionResponse(&sub, groups, username, requestedModel), nil
 			}
 		}
 
@@ -286,7 +286,7 @@ func (s *Selector) Select(groups []string, username string, requestedSubscriptio
 		if err := checkModelHealth(&accessibleSubs[0], requestedModel); err != nil {
 			return nil, err
 		}
-		return toResponseWithResolvedModel(&accessibleSubs[0], requestedModel), nil
+		return s.toSelectionResponse(&accessibleSubs[0], groups, username, requestedModel), nil
 	}
 
 	// User has multiple subscriptions - require explicit selection
@@ -912,6 +912,41 @@ func toResponseWithResolvedModel(sub *subscription, resolvedModel string) *Selec
 		resp.ResolvedModel = ref.Namespace + "/" + ref.Name
 	}
 	return resp
+}
+
+// toSelectionResponse is the response for the selected subscription, with the access decision for the user.
+func (s *Selector) toSelectionResponse(sub *subscription, groups []string, username, requestedModel string) *SelectResponse {
+	resp := toResponseWithResolvedModel(sub, requestedModel)
+	resp.AccessAllowed = s.isModelAccessAllowed(sub, groups, username, requestedModel)
+	return resp
+}
+
+// isModelAccessAllowed reports whether a MaaSAuthPolicy grants the user the requested model of sub.
+func (s *Selector) isModelAccessAllowed(sub *subscription, groups []string, username, requestedModel string) bool {
+	if sub.DeletionTimestamp != nil {
+		return false
+	}
+	if requestedModel == "" {
+		return true
+	}
+	if s.accessChecker == nil {
+		return false
+	}
+	authorizedSet := s.accessChecker.AuthorizedModels(groups, username)
+
+	// A namespace/name pair names one modelRef. Another one that the user may use and that has
+	// this name as its alias must not replace it.
+	if ns, name, ok := strings.Cut(requestedModel, "/"); ok {
+		for _, ref := range sub.ModelRefs {
+			if ref.Namespace == ns && ref.Name == name {
+				return authorizedSet[authpolicy.ModelKey{Namespace: ns, Name: name}]
+			}
+		}
+	}
+	// Several modelRefs can share an alias. One that the user may use is enough.
+	authorizedSub := *sub
+	authorizedSub.ModelRefs = filterAuthorizedModels(sub.ModelRefs, authorizedSet)
+	return findModelRef(&authorizedSub, requestedModel) != nil
 }
 
 // NoSubscriptionError indicates no matching subscription found.
